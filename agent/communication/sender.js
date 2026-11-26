@@ -6,12 +6,25 @@ const logger = require('../utils/logger');
 
 // Bounded local log queue
 const MAX_QUEUE_SIZE = 500;
+const BATCH_SIZE = 50;
 const logQueue = [];
 
 // Backoff state
 let backoffDelay = 1000;
 const MAX_BACKOFF_DELAY = 30000;
 let isBackendAvailable = true;
+
+// Diagnostic telemetry (never stores credentials)
+const diagnostics = {
+  collectedCount: 0,
+  queuedCount: 0,
+  sentCount: 0,
+  acceptedCount: 0,
+  rejectedCount: 0,
+  droppedCount: 0,
+  lastSuccessfulDelivery: null,
+  lastDeliveryError: null,
+};
 
 const postJson = (endpointPath, payload) => {
   return new Promise((resolve, reject) => {
@@ -46,7 +59,7 @@ const postJson = (endpointPath, payload) => {
               resolve({ success: true });
             }
           } else {
-            reject(new Error(`HTTP ${res.statusCode}: ${respData}`));
+            reject(new Error(`HTTP ${res.statusCode}: ${respData.slice(0, 200)}`));
           }
         });
       });
@@ -85,30 +98,60 @@ const sendMetrics = async (metricsPayload) => {
 };
 
 const enqueueLogs = (logs = []) => {
-  if (!logs || logs.length === 0) return;
+  if (!Array.isArray(logs) || logs.length === 0) return;
+
+  diagnostics.collectedCount += logs.length;
 
   for (const log of logs) {
     if (logQueue.length >= MAX_QUEUE_SIZE) {
-      // Drop oldest to keep queue strictly bounded
       logQueue.shift();
+      diagnostics.droppedCount += 1;
+      logger.warn(`Log queue overflow (max ${MAX_QUEUE_SIZE}): dropped oldest entry (total dropped: ${diagnostics.droppedCount}).`);
     }
     logQueue.push(log);
   }
+  diagnostics.queuedCount = logQueue.length;
 };
 
 const flushLogQueue = async () => {
-  if (logQueue.length === 0 || !isBackendAvailable) return;
+  if (logQueue.length === 0) return { sent: 0, accepted: 0, rejected: 0 };
 
-  const batch = logQueue.splice(0, 50); // Send in batches of up to 50
+  const batch = logQueue.splice(0, BATCH_SIZE);
+  diagnostics.sentCount += batch.length;
+
   try {
-    await postJson('/api/logs/batch', { logs: batch });
+    const res = await postJson('/api/logs/batch', { logs: batch });
+    if (!isBackendAvailable) {
+      logger.info('Backend connection re-established via log delivery!');
+      isBackendAvailable = true;
+      backoffDelay = 1000;
+    }
+
+    const accepted = res?.data?.ingested ?? batch.length;
+    const rejected = res?.data?.rejected ?? 0;
+    diagnostics.acceptedCount += accepted;
+    diagnostics.rejectedCount += rejected;
+    diagnostics.queuedCount = logQueue.length;
+    diagnostics.lastSuccessfulDelivery = new Date().toISOString();
+    diagnostics.lastDeliveryError = null;
+
+    logger.debug(
+      `Log batch delivered: sent=${batch.length}, accepted=${accepted}, rejected=${rejected}, queued=${logQueue.length}`
+    );
+
+    return { sent: batch.length, accepted, rejected };
   } catch (err) {
+    diagnostics.lastDeliveryError = err.message;
     logger.warn(`Failed to flush log batch (${batch.length} logs): ${err.message}. Re-queueing.`);
-    // Put back at beginning of queue
+    // Put back at beginning of queue while respecting MAX_QUEUE_SIZE
     logQueue.unshift(...batch);
     if (logQueue.length > MAX_QUEUE_SIZE) {
+      const overflow = logQueue.length - MAX_QUEUE_SIZE;
       logQueue.splice(MAX_QUEUE_SIZE);
+      diagnostics.droppedCount += overflow;
     }
+    diagnostics.queuedCount = logQueue.length;
+    return { sent: 0, accepted: 0, rejected: 0, error: err.message };
   }
 };
 
@@ -119,4 +162,5 @@ module.exports = {
   flushLogQueue,
   getQueueSize: () => logQueue.length,
   isBackendHealthy: () => isBackendAvailable,
+  getSenderDiagnostics: () => ({ ...diagnostics, queuedCount: logQueue.length }),
 };

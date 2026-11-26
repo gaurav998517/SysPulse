@@ -30,8 +30,41 @@ import { Badge } from '../components/common/Badge';
 export const Overview = () => {
   const { latestMetric, metricHistory, liveLogs, machineStatus, alerts, isStale } = useSocket();
   const [historyData, setHistoryData] = useState([]);
+  const [initialAlerts, setInitialAlerts] = useState([]);
   const [timeFilter, setTimeFilter] = useState('10m'); // '10m', '1h', '24h'
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+
+  // Fetch active alerts on mount so Overview doesn't sit empty before next Socket.IO event
+  useEffect(() => {
+    const fetchInitialAlerts = async () => {
+      try {
+        const res = await api.get('/alerts?status=ACTIVE&limit=10');
+        if (res.data?.success) {
+          setInitialAlerts(res.data.data || []);
+        }
+      } catch (err) {
+        // Fallback to live Socket.IO alerts
+      }
+    };
+    fetchInitialAlerts();
+  }, []);
+
+  // Merge live Socket.IO alerts over initial fetched alerts
+  const activeAlertsList = React.useMemo(() => {
+    const map = new Map();
+    for (const a of initialAlerts) {
+      if (a.status === 'ACTIVE') map.set(a._id || `${a.machineId}-${a.type}-${a.mount}`, a);
+    }
+    for (const a of alerts) {
+      const key = a._id || `${a.machineId}-${a.type}-${a.mount}`;
+      if (a.status === 'RESOLVED') {
+        map.delete(key);
+      } else {
+        map.set(key, a);
+      }
+    }
+    return Array.from(map.values()).slice(0, 6);
+  }, [initialAlerts, alerts]);
 
   // Fetch historical metrics when timeFilter changes or on initial load
   useEffect(() => {
@@ -131,8 +164,10 @@ export const Overview = () => {
               </Badge>
             </div>
             <p className="text-xs text-sysMuted mt-0.5">
+              {machineStatus?.machineId ? `ID: ${machineStatus.machineId} • ` : ''}
               OS: {machineStatus?.systemInfo?.distro || machineStatus?.operatingSystem || 'Unknown'} •
               Cores: {machineStatus?.systemInfo?.cores ?? '—'} • RAM: {machineStatus?.systemInfo?.totalMemory ? formatBytes(machineStatus.systemInfo.totalMemory) : '—'}
+              {machineStatus?.lastHeartbeat ? ` • Last seen: ${new Date(machineStatus.lastHeartbeat).toLocaleTimeString()}` : ''}
             </p>
           </div>
         </div>
@@ -381,31 +416,56 @@ export const Overview = () => {
           </div>
 
           <div className="space-y-2.5">
-            {alerts.length === 0 ? (
+            {activeAlertsList.length === 0 ? (
               <div className="p-6 text-center text-sysMuted text-xs bg-sysSecondary/20 rounded-xl border border-sysBorder">
                 <ShieldCheck className="w-7 h-7 text-sysHealthy mx-auto mb-2 opacity-80" />
                 <span>All systems healthy. No active alerts detected.</span>
               </div>
             ) : (
-              alerts.slice(0, 4).map((alert) => (
-                <div
-                  key={alert._id || alert.type}
-                  className="p-3 bg-sysSecondary/40 border border-sysBorder rounded-xl flex items-start justify-between gap-3"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <Badge variant={alert.severity} size="xs">
-                        {alert.severity}
-                      </Badge>
-                      <span className="text-xs font-semibold text-sysText">{alert.type}</span>
+              activeAlertsList.map((alert) => {
+                const mount = alert.diskMount || alert.mount || alert.metadata?.mount;
+                const val = alert.metricValue ?? alert.metadata?.diskUsage ?? alert.metadata?.cpuUsage ?? alert.metadata?.ramUsage;
+                const threshold = alert.threshold ?? (alert.severity === 'CRITICAL' ? alert.metadata?.criticalThreshold : alert.metadata?.warningThreshold);
+                const hostLabel = alert.hostname || alert.metadata?.hostname || 'Unknown Machine';
+                const osLabel = alert.operatingSystem || alert.metadata?.operatingSystem || 'Unknown';
+
+                return (
+                  <div
+                    key={alert._id || `${alert.machineId}-${alert.type}-${mount}`}
+                    className="p-3.5 bg-sysSecondary/40 border border-sysBorder rounded-xl flex items-start justify-between gap-3"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge variant={alert.severity} size="xs">
+                          {alert.severity}
+                        </Badge>
+                        <span className="text-xs font-bold text-sysText">{alert.type}</span>
+                      </div>
+                      <div className="text-[11px] text-sysText/90 font-mono space-y-0.5">
+                        <div>
+                          Machine: <span className="font-semibold text-sysAccent">{hostLabel}</span>{' '}
+                          <span className="text-sysMuted">({alert.machineId})</span> •{' '}
+                          <span>{osLabel}</span>
+                        </div>
+                        {mount && (
+                          <div>Disk: <span className="text-sysText">{mount}</span></div>
+                        )}
+                        {typeof val === 'number' && (
+                          <div className="text-sysMuted">
+                            Usage: <span className="text-sysText font-semibold">{val.toFixed(1)}%</span>
+                            {threshold != null && (
+                              <span> • {alert.severity === 'CRITICAL' ? 'Critical' : 'Warning'} threshold: {threshold}%</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <p className="text-xs text-sysMuted">{alert.message}</p>
+                    <span className="text-[10px] text-sysMuted font-mono whitespace-nowrap">
+                      {new Date(alert.lastObservedAt || alert.createdAt).toLocaleTimeString()}
+                    </span>
                   </div>
-                  <span className="text-[10px] text-sysMuted font-mono whitespace-nowrap">
-                    {new Date(alert.createdAt || alert.lastObservedAt).toLocaleTimeString()}
-                  </span>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -437,6 +497,9 @@ export const Overview = () => {
                     <Badge variant={log.severity} size="xs">
                       {log.severity}
                     </Badge>
+                    <span className="text-[11px] text-sysAccent font-sans shrink-0">
+                      [{log.hostname || log.machineId}]
+                    </span>
                     <span className="text-sysText truncate">{log.message}</span>
                   </div>
                   <span className="text-[10px] text-sysMuted whitespace-nowrap">

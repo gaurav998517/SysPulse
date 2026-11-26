@@ -9,6 +9,114 @@ let lastNetworkStats = null;
 let lastDiskIoStats = null;
 let lastCpuMeasure = null;
 
+// macOS APFS synthetic/system utility mounts that are not independent user storage
+const MACOS_EXCLUDED_MOUNTS = new Set([
+  '/System/Volumes/VM',
+  '/System/Volumes/Preboot',
+  '/System/Volumes/Update',
+  '/System/Volumes/xarts',
+  '/System/Volumes/iSCPreboot',
+  '/System/Volumes/Hardware',
+  '/System/Volumes/Baseband',
+  '/Volumes/Recovery',
+  '/dev',
+]);
+
+const LINUX_EXCLUDED_FS_TYPES = new Set([
+  'tmpfs',
+  'devtmpfs',
+  'squashfs',
+  'overlay',
+  'proc',
+  'sysfs',
+  'cgroup',
+  'cgroup2',
+  'devpts',
+  'securityfs',
+  'pstore',
+]);
+
+/**
+ * Filter, classify, and deduplicate disk volumes for the current OS.
+ */
+const filterAndClassifyDisks = (rawDrives, platform = os.platform()) => {
+  if (!Array.isArray(rawDrives)) return [];
+
+  const seenMounts = new Set();
+  const result = [];
+
+  for (const d of rawDrives) {
+    if (!d || !d.mount || !d.size || d.size <= 0) continue;
+
+    const mount = d.mount;
+    const fsName = d.fs || '';
+    const fsType = (d.type || '').toLowerCase();
+
+    if (seenMounts.has(mount)) continue;
+
+    if (platform === 'darwin') {
+      if (
+        MACOS_EXCLUDED_MOUNTS.has(mount) ||
+        mount.startsWith('/System/Volumes/Update/') ||
+        mount.startsWith('/private/var/vm') ||
+        fsName === 'devfs' ||
+        fsName.startsWith('map ')
+      ) {
+        continue;
+      }
+    } else if (platform === 'linux') {
+      if (
+        LINUX_EXCLUDED_FS_TYPES.has(fsType) ||
+        mount.startsWith('/snap/') ||
+        mount.startsWith('/sys') ||
+        mount.startsWith('/proc') ||
+        mount === '/boot/efi'
+      ) {
+        continue;
+      }
+    }
+
+    seenMounts.add(mount);
+
+    // Classify volume role
+    let role = 'data';
+    if (platform === 'darwin') {
+      if (mount === '/') role = 'system';
+      else if (mount === '/System/Volumes/Data') role = 'data';
+      else if (mount.startsWith('/Volumes/')) role = 'external';
+    } else if (platform === 'win32') {
+      if (mount.toUpperCase().startsWith('C:')) role = 'system';
+      else role = d.type === 'Removable Disk' ? 'external' : 'data';
+    } else {
+      if (mount === '/') role = 'system';
+      else if (mount.startsWith('/mnt/') || mount.startsWith('/media/')) role = 'external';
+    }
+
+    const usePercent = typeof d.usePercent === 'number'
+      ? d.usePercent
+      : typeof d.use === 'number'
+        ? parseFloat(d.use.toFixed(1))
+        : (d.size > 0 && typeof d.used === 'number'
+            ? parseFloat(((d.used / d.size) * 100).toFixed(1))
+            : null);
+
+    if (usePercent === null) continue;
+
+    result.push({
+      fs: fsName || mount,
+      mount,
+      type: d.type || 'unknown',
+      role,
+      size: d.size,
+      used: d.used ?? 0,
+      available: d.available ?? 0,
+      usePercent: Math.min(100, Math.max(0, parseFloat(usePercent.toFixed(1)))),
+    });
+  }
+
+  return result;
+};
+
 // Helper to measure TCP latency to endpoint
 const measureNetworkLatency = (endpoint, port = 80, timeout = 2000) => {
   return new Promise((resolve) => {
@@ -50,7 +158,6 @@ const getFallbackCpuUsage = () => {
   const current = { totalIdle, totalTick, time: Date.now() };
 
   if (!lastCpuMeasure) {
-    // First sample — cannot compute delta yet. Return null to skip this reading.
     lastCpuMeasure = current;
     return null;
   }
@@ -59,34 +166,33 @@ const getFallbackCpuUsage = () => {
   const totalDelta = current.totalTick - lastCpuMeasure.totalTick;
   lastCpuMeasure = current;
 
-  if (totalDelta === 0) return null; // No time elapsed — skip
+  if (totalDelta === 0) return null;
 
   const usagePercent = ((totalDelta - idleDelta) / totalDelta) * 100;
   const overall = Math.min(100, Math.max(0, parseFloat(usagePercent.toFixed(1))));
   return {
     overall,
-    cores: cpus.map((_, i) => ({ core: i, usage: overall })), // Approximate per-core
+    cores: cpus.map((_, i) => ({ core: i, usage: overall })),
   };
 };
 
-// Cross-platform disk drives scanner
+// Cross-platform disk drives fallback scanner using fs.statfsSync
 const getPlatformDiskDrives = () => {
   const platform = os.platform();
-  const drives = [];
+  const rawDrives = [];
 
   let candidates = [];
   if (platform === 'win32') {
     candidates = ['C:\\', 'D:\\', 'E:\\', 'F:\\'];
   } else if (platform === 'darwin') {
-    candidates = ['/'];
-    // Also scan /Volumes for mounted external drives on macOS
+    candidates = ['/', '/System/Volumes/Data'];
     try {
-      const { readdirSync, statSync } = require('fs');
+      const { readdirSync } = require('fs');
       const volumes = readdirSync('/Volumes').map((v) => `/Volumes/${v}`);
       candidates.push(...volumes);
     } catch (e) { /* /Volumes not accessible */ }
   } else {
-    candidates = ['/', '/home', '/tmp'];
+    candidates = ['/', '/home', '/var'];
   }
 
   for (const drivePath of candidates) {
@@ -99,10 +205,10 @@ const getPlatformDiskDrives = () => {
       const used = size - available;
       const usePercent = size > 0 ? (used / size) * 100 : 0;
 
-      drives.push({
+      rawDrives.push({
         fs: drivePath,
         mount: drivePath,
-        type: platform === 'win32' ? 'NTFS' : 'unknown',
+        type: platform === 'win32' ? 'NTFS' : platform === 'darwin' ? 'APFS' : 'ext4',
         size,
         used,
         available,
@@ -113,72 +219,66 @@ const getPlatformDiskDrives = () => {
     }
   }
 
-  return drives;
+  return filterAndClassifyDisks(rawDrives, platform);
 };
 
 const collectSystemMetrics = async () => {
   const now = Date.now();
+  const platform = os.platform();
 
   // 1. CPU — try systeminformation first, fall back to os.cpus() delta
   let cpuUsage = null;
   let cpuCores = [];
   try {
     const currentLoad = await si.currentLoad();
-    cpuUsage = parseFloat(currentLoad.currentLoad.toFixed(1));
-    cpuCores = currentLoad.cpus.map((c, idx) => ({
-      core: idx,
-      usage: parseFloat(c.load.toFixed(1)),
-    }));
+    if (typeof currentLoad?.currentLoad === 'number' && !Number.isNaN(currentLoad.currentLoad)) {
+      cpuUsage = parseFloat(currentLoad.currentLoad.toFixed(1));
+      cpuCores = (currentLoad.cpus || []).map((c, idx) => ({
+        core: idx,
+        usage: parseFloat((c.load ?? 0).toFixed(1)),
+      }));
+    }
   } catch (err) {
     const fallback = getFallbackCpuUsage();
     if (fallback !== null) {
       cpuUsage = fallback.overall;
       cpuCores = fallback.cores;
     }
-    // If fallback is null (first sample), cpuUsage stays null
   }
 
   // 2. RAM — always available via os module
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const usedMem = totalMem - freeMem;
-  const ramUsage = parseFloat(((usedMem / totalMem) * 100).toFixed(1));
+  const ramUsage = totalMem > 0 ? parseFloat(((usedMem / totalMem) * 100).toFixed(1)) : null;
 
-  // 3. Disk — try systeminformation first, fall back to statfsSync
+  // 3. Disk — collect all relevant volumes, filtering synthetic/duplicate mounts
   let diskDrives = [];
   try {
     const fsSize = await si.fsSize();
     if (fsSize && fsSize.length > 0) {
-      diskDrives = fsSize
-        .filter((d) => d.size > 0) // filter out pseudo-filesystems
-        .map((d) => ({
-          fs: d.fs,
-          mount: d.mount,
-          type: d.type,
-          size: d.size,
-          used: d.used,
-          available: d.available,
-          usePercent: parseFloat((d.use || 0).toFixed(1)),
-        }));
+      diskDrives = filterAndClassifyDisks(fsSize, platform);
     }
   } catch (err) {
-    // systeminformation failed — use platform-aware fallback
+    logger.debug(`si.fsSize failed, using fallback scanner: ${err.message}`);
   }
 
   if (diskDrives.length === 0) {
     diskDrives = getPlatformDiskDrives();
   }
 
-  // Calculate primary disk usage — prefer root mount for macOS/Linux, C: for Windows
+  // Primary disk summary: on macOS prefer /System/Volumes/Data (user data volume) over / (sealed OS)
   let primaryDrive;
-  if (os.platform() === 'win32') {
-    primaryDrive = diskDrives.find((d) => d.mount === 'C:\\' || d.mount.startsWith('C:'));
+  if (platform === 'win32') {
+    primaryDrive = diskDrives.find((d) => d.mount === 'C:\\' || d.mount.toUpperCase().startsWith('C:'));
+  } else if (platform === 'darwin') {
+    primaryDrive = diskDrives.find((d) => d.mount === '/System/Volumes/Data') || diskDrives.find((d) => d.mount === '/');
   } else {
     primaryDrive = diskDrives.find((d) => d.mount === '/');
   }
   primaryDrive = primaryDrive || diskDrives[0];
 
-  // If no disk data at all, report null (do not fabricate)
+  // Report null explicitly if no disk data could be collected (never fabricate)
   const overallDiskUsage = primaryDrive != null ? primaryDrive.usePercent : null;
 
   // 4. Disk I/O rates
@@ -201,7 +301,7 @@ const collectSystemMetrics = async () => {
     }
     lastDiskIoStats = { read: diskReadBytes, write: diskWriteBytes, time: now };
   } catch (err) {
-    // Disk I/O unsupported on this platform — keep zeros
+    // Disk I/O unsupported
   }
 
   // 5. Network throughput rates
@@ -243,14 +343,21 @@ const collectSystemMetrics = async () => {
   // 7. Uptime
   const uptime = Math.floor(os.uptime());
 
-  // Build the payload — omit null values from required numeric fields
-  // cpuUsage null means "first sample, cannot compute yet"
-  const payload = {
+  if (cpuUsage === null) {
+    logger.debug('CPU usage unavailable for this sample — reporting null');
+  }
+  if (overallDiskUsage === null) {
+    logger.debug('Disk usage unavailable for this sample — reporting null');
+  }
+
+  return {
     machineId: config.machineId,
+    cpuUsage,
     cpuCores,
     ramUsage,
     ramUsed: usedMem,
     ramTotal: totalMem,
+    diskUsage: overallDiskUsage,
     diskDrives,
     diskReadBytes,
     diskWriteBytes,
@@ -260,30 +367,14 @@ const collectSystemMetrics = async () => {
     networkReceivedBytes,
     networkSentRate,
     networkReceivedRate,
-    networkLatency: networkLatency !== null ? networkLatency : 0,
+    networkLatency,
     uptime,
     timestamp: new Date().toISOString(),
   };
-
-  // Required fields — only include if we have real values
-  if (cpuUsage !== null) payload.cpuUsage = cpuUsage;
-  if (overallDiskUsage !== null) payload.diskUsage = overallDiskUsage;
-
-  // If cpuUsage or diskUsage is unavailable, fill with 0 so the backend doesn't reject
-  // but mark them clearly as unavailable in the log
-  if (cpuUsage === null) {
-    payload.cpuUsage = 0;
-    logger.debug('CPU usage unavailable on first sample — reporting 0 for this reading');
-  }
-  if (overallDiskUsage === null) {
-    payload.diskUsage = 0;
-    logger.debug('Disk usage unavailable — reporting 0 for this reading');
-  }
-
-  return payload;
 };
 
 module.exports = {
   collectSystemMetrics,
   measureNetworkLatency,
+  filterAndClassifyDisks,
 };

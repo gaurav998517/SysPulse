@@ -28,7 +28,7 @@ export const Settings = () => {
     disk: { warning: 85, critical: 95 },
   });
   const [isSaving, setIsSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState('');
   const [saveError, setSaveError] = useState('');
 
   // ── Registered machines (fetched from backend) ───────────────────────────────
@@ -40,6 +40,21 @@ export const Settings = () => {
   const [commandsList, setCommandsList] = useState([]);
   const [isExecutingCmd, setIsExecutingCmd] = useState(false);
   const [selectedResult, setSelectedResult] = useState(null);
+
+  // ── Helper: pick active target while preserving admin selection when valid ──
+  const reconcileSelectedMachine = (machineList, currentId) => {
+    if (!machineList || machineList.length === 0) return '';
+    const current = machineList.find((m) => m.machineId === currentId);
+    // Preserve current selection if it still exists and is ONLINE
+    if (current && current.status === 'ONLINE') {
+      return current.machineId;
+    }
+    // Prevent an offline machine from remaining selected when an ONLINE machine exists
+    const firstOnline = machineList.find((m) => m.status === 'ONLINE');
+    if (firstOnline) return firstOnline.machineId;
+    // Otherwise keep current if it still exists, or fall back to first machine
+    return current ? current.machineId : machineList[0].machineId;
+  };
 
   // ── Fetch thresholds, machines, and recent commands on mount ─────────────────
   useEffect(() => {
@@ -58,10 +73,7 @@ export const Settings = () => {
         if (machinesRes.status === 'fulfilled' && machinesRes.value.data?.success) {
           const machineList = machinesRes.value.data.data || [];
           setMachines(machineList);
-          // Auto-select first online machine, or first machine if none online
-          const online = machineList.find((m) => m.status === 'ONLINE');
-          const autoSelect = online || machineList[0];
-          if (autoSelect) setSelectedMachineId(autoSelect.machineId);
+          setSelectedMachineId((prev) => reconcileSelectedMachine(machineList, prev));
         }
 
         if (cmdsRes.status === 'fulfilled' && cmdsRes.value.data?.success) {
@@ -82,7 +94,9 @@ export const Settings = () => {
         setIsMachinesLoading(true);
         const res = await api.get('/machines');
         if (res.data?.success) {
-          setMachines(res.data.data || []);
+          const machineList = res.data.data || [];
+          setMachines(machineList);
+          setSelectedMachineId((prev) => reconcileSelectedMachine(machineList, prev));
         }
       } catch (err) { /* ignore */ }
       finally { setIsMachinesLoading(false); }
@@ -91,16 +105,37 @@ export const Settings = () => {
     return () => clearInterval(interval);
   }, []);
 
+  const handleDecommissionMachine = async (machineId) => {
+    if (!isAdmin || !machineId) return;
+    if (!window.confirm(`Remove obsolete machine registration '${machineId}'?`)) return;
+    try {
+      await api.delete(`/machines/${encodeURIComponent(machineId)}`);
+      const res = await api.get('/machines');
+      if (res.data?.success) {
+        const machineList = res.data.data || [];
+        setMachines(machineList);
+        setSelectedMachineId((prev) => reconcileSelectedMachine(machineList, prev));
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to remove machine');
+    }
+  };
+
   const handleThresholdSave = async (e) => {
     e.preventDefault();
     if (!isAdmin) return;
     setIsSaving(true);
-    setSaveSuccess(false);
+    setSaveSuccess('');
     setSaveError('');
     try {
-      await api.put('/settings/thresholds', thresholds);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 4000);
+      const res = await api.put('/settings/thresholds', thresholds);
+      const count = res.data?.reevaluation?.evaluatedMachines?.length ?? 0;
+      const evalErrors = res.data?.reevaluation?.errors?.length ?? 0;
+      setSaveSuccess(
+        `Thresholds saved and reevaluated across ${count} machine(s)` +
+        (evalErrors > 0 ? ` (${evalErrors} evaluation warning(s))` : '.')
+      );
+      setTimeout(() => setSaveSuccess(''), 5000);
     } catch (err) {
       setSaveError(err.response?.data?.message || 'Failed to update thresholds');
       setTimeout(() => setSaveError(''), 5000);
@@ -185,14 +220,25 @@ export const Settings = () => {
             </select>
 
             {selectedMachine && (
-              <div className="flex items-center gap-2 text-xs text-sysMuted">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-sysMuted">
                 <Badge variant={selectedMachine.status}>{selectedMachine.status}</Badge>
-                <span className="text-sysMuted">
-                  OS: {selectedMachine.operatingSystem || 'Unknown'} •
+                <span>
+                  Host: <strong className="text-sysText">{selectedMachine.hostname}</strong> •
+                  ID: <code className="text-sysAccent">{selectedMachine.machineId}</code> •
+                  OS: <strong className="text-sysText">{selectedMachine.operatingSystem || 'Unknown'}</strong> •
                   Last seen: {selectedMachine.lastHeartbeat
-                    ? new Date(selectedMachine.lastHeartbeat).toLocaleTimeString()
+                    ? new Date(selectedMachine.lastHeartbeat).toLocaleString()
                     : 'Never'}
                 </span>
+                {isAdmin && selectedMachine.status === 'OFFLINE' && (
+                  <button
+                    type="button"
+                    onClick={() => handleDecommissionMachine(selectedMachine.machineId)}
+                    className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-medium transition-colors"
+                  >
+                    Remove Offline Node
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -309,7 +355,7 @@ export const Settings = () => {
                 {saveSuccess && (
                   <span className="text-sysHealthy flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4" />
-                    Thresholds saved and persisted to database!
+                    {saveSuccess}
                   </span>
                 )}
                 {saveError && (

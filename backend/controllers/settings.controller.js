@@ -16,11 +16,12 @@ const getThresholdSettings = (req, res) => {
 const updateThresholdSettings = async (req, res) => {
   try {
     const updatedBy = req.user ? req.user.username : 'admin';
-    const updated = await updateThresholds(req.body, updatedBy);
+    const { thresholds, reevaluation } = await updateThresholds(req.body, updatedBy);
     return res.status(200).json({
       success: true,
-      message: 'Alert thresholds updated and persisted successfully',
-      data: updated,
+      message: 'Alert thresholds updated, persisted, and reevaluated across registered machines',
+      data: thresholds,
+      reevaluation,
     });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });

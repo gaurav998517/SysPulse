@@ -22,6 +22,7 @@ const machineSchema = new mongoose.Schema({
     platform: String,
     arch: String,
     release: String,
+    distro: String,
   },
   status: {
     type: String,

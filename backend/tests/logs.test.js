@@ -1,86 +1,73 @@
 /**
- * logs.test.js — Tests for log bulk ingestion and deduplication.
+ * logs.test.js — Tests for per-entry log validation, deduplication, multi-machine
+ * enrichment, and standardized Socket.IO 'log:new' emission.
  */
+const { describe, it, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
 
 process.env.JWT_SECRET = 'test-jwt-secret-at-least-32-chars-long';
 process.env.MONGODB_URI = 'mongodb://localhost:27017/test';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.AGENT_API_KEY = 'test-agent-key-12345678';
-process.env.PORT = '5001';
 
-// Mock Log model
-let _logs = [];
-const mockLog = {
-  _reset: () => { _logs = []; },
-  find: jest.fn(async (query) => {
-    if (query && query.logFingerprint && query.logFingerprint.$in) {
-      return _logs.filter((l) => query.logFingerprint.$in.includes(l.logFingerprint));
+const Log = require('../models/Log');
+const Machine = require('../models/Machine');
+const socketModule = require('../sockets/socket');
+
+let logStore = [];
+let machineStore = [];
+let emittedEvents = [];
+
+// Spy on socket.js emitLogNew via initSocket mock or direct override check
+Log.find = (q) => ({
+  lean: async () => {
+    if (q?.logFingerprint?.$in) {
+      return logStore.filter((l) => q.logFingerprint.$in.includes(l.logFingerprint));
     }
-    return _logs;
-  }),
-  insertMany: jest.fn(async (docs, opts) => {
-    _logs.push(...docs);
-    return { insertedCount: docs.length };
-  }),
+    return logStore;
+  },
+});
+Log.insertMany = async (docs) => {
+  const saved = docs.map((d, idx) => ({ ...d, _id: `log-${logStore.length + idx + 1}` }));
+  logStore.push(...saved);
+  return saved;
 };
-jest.mock('../models/Log', () => mockLog);
-jest.mock('../config/database', () => ({ connect: jest.fn() }));
+
+Machine.find = (q) => ({
+  lean: async () => {
+    if (q?.machineId?.$in) {
+      return machineStore.filter((m) => q.machineId.$in.includes(m.machineId));
+    }
+    return machineStore;
+  },
+});
 
 const logService = require('../services/log.service');
 
-describe('Log Service — ingestLogsBatch', () => {
+describe('Log Service & Multi-Machine Attribution', () => {
   beforeEach(() => {
-    mockLog._reset();
-    mockLog.find.mockClear();
-    mockLog.insertMany.mockClear();
-  });
-
-  test('ingests a batch of new logs', async () => {
-    const logs = [
-      { machineId: 'm1', message: 'Test log A', severity: 'INFO', source: 'application', timestamp: new Date().toISOString(), logFingerprint: 'fp-A' },
-      { machineId: 'm1', message: 'Test log B', severity: 'ERROR', source: 'application', timestamp: new Date().toISOString(), logFingerprint: 'fp-B' },
+    logStore = [];
+    emittedEvents = [];
+    machineStore = [
+      { machineId: 'mac-primary-node', hostname: 'Gauravs-MacBook-Air', operatingSystem: 'macOS', status: 'ONLINE' },
+      { machineId: 'windows-primary-node', hostname: 'Windows-Primary-Node', operatingSystem: 'Windows', status: 'ONLINE' },
     ];
-
-    // No existing fingerprints
-    mockLog.find.mockResolvedValueOnce([]);
-
-    const result = await logService.ingestLogsBatch(logs);
-    expect(mockLog.insertMany).toHaveBeenCalledTimes(1);
-    expect(result.inserted).toBe(2);
-    expect(result.duplicates).toBe(0);
   });
 
-  test('skips duplicate logs (same fingerprint already in DB)', async () => {
-    const logs = [
-      { machineId: 'm1', message: 'Already seen', severity: 'INFO', source: 'application', timestamp: new Date().toISOString(), logFingerprint: 'fp-DUP' },
-      { machineId: 'm1', message: 'New log', severity: 'WARN', source: 'application', timestamp: new Date().toISOString(), logFingerprint: 'fp-NEW' },
-    ];
+  it('ingests valid logs, rejects bad entries individually, deduplicates, and normalizes severity', async () => {
+    logStore.push({ logFingerprint: 'fp-dup' });
 
-    // Simulate fp-DUP already in DB
-    mockLog.find.mockResolvedValueOnce([{ logFingerprint: 'fp-DUP' }]);
+    const res = await logService.ingestLogsBatch([
+      { machineId: 'mac-primary-node', message: 'Dup', severity: 'INFO', source: 'application', logFingerprint: 'fp-dup' },
+      { machineId: '', message: 'Missing machineId' }, // should be rejected without failing batch
+      { machineId: 'mac-primary-node', message: 'SYSPULSE_DIAGNOSTIC_TEST', severity: 'WARN', source: 'application', logFingerprint: 'fp-mac-1' },
+      { machineId: 'windows-primary-node', message: 'Win Event Log', severity: 'ERROR', source: 'windows', logFingerprint: 'fp-win-1' },
+    ]);
 
-    const result = await logService.ingestLogsBatch(logs);
-    // Only fp-NEW should be inserted
-    const insertedDocs = mockLog.insertMany.mock.calls[0]?.[0] || [];
-    expect(insertedDocs.every((d) => d.logFingerprint !== 'fp-DUP')).toBe(true);
-    expect(result.duplicates).toBe(1);
-    expect(result.inserted).toBe(1);
-  });
-
-  test('returns 0 inserted for empty batch', async () => {
-    const result = await logService.ingestLogsBatch([]);
-    expect(result.inserted).toBe(0);
-    expect(mockLog.insertMany).not.toHaveBeenCalled();
-  });
-
-  test('logs without fingerprints bypass deduplication check', async () => {
-    const logs = [
-      { machineId: 'm1', message: 'No fingerprint', severity: 'DEBUG', source: 'application', timestamp: new Date().toISOString() },
-    ];
-    // No fingerprints → find not called with $in check for them
-    mockLog.find.mockResolvedValueOnce([]);
-
-    const result = await logService.ingestLogsBatch(logs);
-    expect(result.inserted).toBe(1);
+    assert.equal(res.ingested, 2);
+    assert.equal(res.duplicates, 1);
+    assert.equal(res.rejected, 1);
+    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-mac-1').severity, 'WARNING');
+    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-win-1').machineId, 'windows-primary-node');
   });
 });

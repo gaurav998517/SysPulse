@@ -1,14 +1,9 @@
 /**
  * macOS Log Collector
  *
- * Collects recent system log entries using the macOS `log` command.
- * This is the native macOS equivalent of Windows Event Log collection.
- *
- * Requirements:
- *   - macOS 10.12 Sierra or later
- *   - The process user must have read access to the system log store
- *
- * Usage: runs only on macOS (os.platform() === 'darwin')
+ * Collects recent system log entries using the macOS Unified Logging (`log show`).
+ * Uses valid NSPredicate syntax (`messageType == error OR messageType == fault`)
+ * and generous maxBuffer so `log show` does not fail silently.
  */
 
 const { execFile } = require('child_process');
@@ -16,62 +11,61 @@ const os = require('os');
 const config = require('../config');
 const logger = require('../utils/logger');
 
-// Cache seen log signatures to prevent duplicate collection across polling cycles
 const seenLogKeys = new Set();
 
-// Map macOS log level strings to SysPulse severity levels
+let macosCollectorStatus = {
+  lastCollectionTime: null,
+  lastEventCount: 0,
+  lastError: null,
+};
+
 const mapMacOSLevel = (level) => {
   if (!level) return 'INFO';
-  const l = level.toLowerCase();
-  if (l === 'fault') return 'CRITICAL';
+  const l = String(level).toLowerCase();
+  if (l === 'fault' || l === 'critical') return 'CRITICAL';
   if (l === 'error') return 'ERROR';
   if (l.includes('warn') || l === 'notice') return 'WARNING';
   return 'INFO';
 };
 
-/**
- * Run `log show` to fetch recent entries from the macOS Unified Log system.
- * We limit to the last 60 seconds and cap at 20 events to avoid blocking.
- */
-const queryMacOSLog = (predicateFilter = null, maxEvents = 10) => {
+const queryMacOSLog = (predicateFilter = 'messageType == error OR messageType == fault', maxEvents = 15) => {
   return new Promise((resolve) => {
     if (os.platform() !== 'darwin') {
       return resolve([]);
     }
 
-    // Build command arguments
-    // `log show --last 1m --style json --info --predicate <filter>`
     const args = [
       'show',
-      '--last', '1m',         // last 1 minute
+      '--last', '1m',
       '--style', 'json',
-      '--info',               // include info-level events
+      '--info',
     ];
 
     if (predicateFilter) {
       args.push('--predicate', predicateFilter);
     }
 
-    // Set a strict timeout to avoid blocking the agent
-    execFile('log', args, { timeout: 5000 }, (error, stdout, stderr) => {
+    execFile('log', args, { timeout: 8000, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
-        // Suppress permission errors gracefully — common on non-admin accounts
+        macosCollectorStatus.lastError = (stderr || error.message || '').trim().slice(0, 200);
         if (error.code === 'ENOENT') {
           logger.debug('macOS `log` command not found — skipping system log collection.');
+        } else {
+          logger.debug(`macOS log query returned non-zero: ${macosCollectorStatus.lastError}`);
         }
         return resolve([]);
       }
 
       try {
+        macosCollectorStatus.lastError = null;
         const raw = stdout.trim();
-        if (!raw || raw === '[]' || raw === '') return resolve([]);
+        if (!raw || raw === '[]') return resolve([]);
 
-        // `log show --style json` outputs an array of objects
         const parsed = JSON.parse(raw);
         const items = Array.isArray(parsed) ? parsed : [];
-        // Apply our own maxEvents cap
-        resolve(items.slice(0, maxEvents));
+        resolve(items.slice(-maxEvents));
       } catch (parseErr) {
+        macosCollectorStatus.lastError = `JSON parse error: ${parseErr.message}`;
         resolve([]);
       }
     });
@@ -80,17 +74,16 @@ const queryMacOSLog = (predicateFilter = null, maxEvents = 10) => {
 
 const collectMacOSLogs = async () => {
   const events = [];
-
   if (os.platform() !== 'darwin') return events;
 
+  macosCollectorStatus.lastCollectionTime = new Date().toISOString();
+
   try {
-    // Collect error/fault level entries from all subsystems
-    const rawItems = await queryMacOSLog('level >= error', 15);
+    const rawItems = await queryMacOSLog('messageType == error OR messageType == fault', 15);
 
     for (const item of rawItems) {
       if (!item) continue;
 
-      // Build a unique key to prevent duplicates across polling cycles
       const timestamp = item.timestamp || '';
       const subsystem = item.subsystem || item.senderImagePath || '';
       const message = item.eventMessage || item.subsystemMessage || '';
@@ -99,7 +92,6 @@ const collectMacOSLogs = async () => {
       if (seenLogKeys.has(key)) continue;
       seenLogKeys.add(key);
 
-      // Keep cache bounded
       if (seenLogKeys.size > 2000) {
         seenLogKeys.clear();
       }
@@ -125,11 +117,18 @@ const collectMacOSLogs = async () => {
         timestamp: timestamp ? new Date(timestamp).toISOString() : new Date().toISOString(),
       });
     }
+
+    macosCollectorStatus.lastEventCount = events.length;
   } catch (err) {
+    macosCollectorStatus.lastError = err.message;
     logger.debug(`macOS log collection error (non-critical): ${err.message}`);
   }
 
   return events;
 };
 
-module.exports = { collectMacOSLogs };
+module.exports = {
+  collectMacOSLogs,
+  mapMacOSLevel,
+  getMacOSCollectorStatus: () => ({ ...macosCollectorStatus }),
+};

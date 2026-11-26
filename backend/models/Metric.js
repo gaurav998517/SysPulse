@@ -4,6 +4,7 @@ const driveSchema = new mongoose.Schema({
   fs: String,
   mount: String,
   type: String,
+  role: String,
   size: Number,
   used: Number,
   available: Number,
@@ -18,7 +19,7 @@ const metricSchema = new mongoose.Schema({
   },
   cpuUsage: {
     type: Number,
-    required: true,
+    default: null,
     min: 0,
     max: 100,
   },
@@ -28,21 +29,21 @@ const metricSchema = new mongoose.Schema({
   }],
   ramUsage: {
     type: Number,
-    required: true,
+    default: null,
     min: 0,
     max: 100,
   },
   ramUsed: {
     type: Number,
-    required: true,
+    default: null,
   },
   ramTotal: {
     type: Number,
-    required: true,
+    default: null,
   },
   diskUsage: {
     type: Number,
-    required: true,
+    default: null,
     min: 0,
     max: 100,
   },

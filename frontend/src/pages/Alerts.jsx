@@ -20,19 +20,40 @@ export const Alerts = () => {
   const { isAdmin } = useAuth();
 
   const [alertsList, setAlertsList] = useState([]);
+  const [machines, setMachines] = useState([]);
   const [counts, setCounts] = useState({ active: 0, critical: 0, acknowledged: 0, resolved: 0 });
   const [severityFilter, setSeverityFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [typeFilter, setTypeFilter] = useState('all');
+  const [machineFilter, setMachineFilter] = useState('all');
+  const [hostnameFilter, setHostnameFilter] = useState('');
+  const [osFilter, setOsFilter] = useState('all');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState('');
   const [actionLoadingId, setActionLoadingId] = useState(null);
+
+  useEffect(() => {
+    api.get('/machines')
+      .then((res) => { if (res.data?.success) setMachines(res.data.data || []); })
+      .catch(() => {});
+  }, []);
 
   const fetchAlerts = async () => {
     setIsLoading(true);
+    setFetchError('');
     try {
       const params = new URLSearchParams();
       if (severityFilter !== 'all') params.append('severity', severityFilter);
       if (statusFilter !== 'all') params.append('status', statusFilter);
+      if (typeFilter !== 'all') params.append('type', typeFilter);
+      if (machineFilter !== 'all') params.append('machineId', machineFilter);
+      if (hostnameFilter.trim()) params.append('hostname', hostnameFilter.trim());
+      if (osFilter !== 'all') params.append('operatingSystem', osFilter);
+      if (startDate) params.append('startDate', new Date(startDate).toISOString());
+      if (endDate) params.append('endDate', new Date(`${endDate}T23:59:59`).toISOString());
 
       const res = await api.get(`/alerts?${params.toString()}`);
       if (res.data?.success) {
@@ -42,7 +63,7 @@ export const Alerts = () => {
         }
       }
     } catch (err) {
-      console.error('Fetch alerts error:', err);
+      setFetchError(err.response?.data?.message || 'Failed to load alerts from backend.');
     } finally {
       setIsLoading(false);
     }
@@ -50,7 +71,7 @@ export const Alerts = () => {
 
   useEffect(() => {
     fetchAlerts();
-  }, [severityFilter, statusFilter, liveAlerts]);
+  }, [severityFilter, statusFilter, typeFilter, machineFilter, hostnameFilter, osFilter, startDate, endDate, liveAlerts]);
 
   const handleAcknowledge = async (id) => {
     if (!isAdmin) return;
@@ -109,13 +130,79 @@ export const Alerts = () => {
       </div>
 
       {/* Filter Bar */}
-      <div className="bg-sysCard border border-sysBorder rounded-2xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-sysText">Alert Inventory</h2>
-          <p className="text-xs text-sysMuted">Automated threshold triggers & incident lifecycle</p>
+      <div className="bg-sysCard border border-sysBorder rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-sysText">Alert Inventory</h2>
+            <p className="text-xs text-sysMuted">Automated threshold triggers &amp; incident lifecycle</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter('all');
+              setSeverityFilter('all');
+              setTypeFilter('all');
+              setMachineFilter('all');
+              setHostnameFilter('');
+              setOsFilter('all');
+              setStartDate('');
+              setEndDate('');
+            }}
+            className="px-3 py-1.5 bg-sysSecondary hover:bg-sysSecondary/80 text-xs text-sysMuted hover:text-sysText rounded-lg border border-sysBorder"
+          >
+            Reset Filters
+          </button>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <input
+            type="text"
+            placeholder="Filter by hostname..."
+            value={hostnameFilter}
+            onChange={(e) => setHostnameFilter(e.target.value)}
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText placeholder:text-sysMuted focus:outline-none focus:border-sysAccent"
+          />
+
+          <select
+            value={machineFilter}
+            onChange={(e) => setMachineFilter(e.target.value)}
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText focus:outline-none focus:border-sysAccent"
+          >
+            <option value="all">All Machine IDs</option>
+            {machines.map((m) => (
+              <option key={m.machineId} value={m.machineId}>
+                {m.hostname} ({m.machineId})
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={osFilter}
+            onChange={(e) => setOsFilter(e.target.value)}
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText focus:outline-none focus:border-sysAccent"
+          >
+            <option value="all">All Operating Systems</option>
+            <option value="macOS">macOS</option>
+            <option value="Windows">Windows</option>
+            <option value="Linux">Linux</option>
+          </select>
+
+          <select
+            value={typeFilter}
+            onChange={(e) => setTypeFilter(e.target.value)}
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText focus:outline-none focus:border-sysAccent"
+          >
+            <option value="all">All Alert Types</option>
+            <option value="DISK_CRITICAL">DISK_CRITICAL</option>
+            <option value="DISK_WARNING">DISK_WARNING</option>
+            <option value="RAM_CRITICAL">RAM_CRITICAL</option>
+            <option value="RAM_WARNING">RAM_WARNING</option>
+            <option value="CPU_CRITICAL">CPU_CRITICAL</option>
+            <option value="CPU_WARNING">CPU_WARNING</option>
+            <option value="AGENT_OFFLINE">AGENT_OFFLINE</option>
+            <option value="LOG_CRITICAL_EVENT">LOG_CRITICAL_EVENT</option>
+          </select>
+
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
@@ -137,12 +224,40 @@ export const Alerts = () => {
             <option value="WARNING">WARNING</option>
             <option value="INFO">INFO</option>
           </select>
+
+          <input
+            type="date"
+            value={startDate}
+            onChange={(e) => setStartDate(e.target.value)}
+            title="Start date"
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText focus:outline-none focus:border-sysAccent"
+          />
+
+          <input
+            type="date"
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            title="End date"
+            className="px-3 py-2 bg-sysSecondary/50 border border-sysBorder rounded-lg text-xs text-sysText focus:outline-none focus:border-sysAccent"
+          />
         </div>
       </div>
 
+      {/* Error / Loading states */}
+      {fetchError && (
+        <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-400">
+          {fetchError}
+        </div>
+      )}
+
       {/* Alerts List */}
       <div className="space-y-3">
-        {alertsList.length === 0 ? (
+        {isLoading && alertsList.length === 0 ? (
+          <div className="bg-sysCard border border-sysBorder rounded-2xl p-12 text-center text-sysMuted text-xs flex items-center justify-center gap-2">
+            <RefreshCw className="w-4 h-4 animate-spin text-sysAccent" />
+            <span>Loading alerts...</span>
+          </div>
+        ) : alertsList.length === 0 ? (
           <div className="bg-sysCard border border-sysBorder rounded-2xl p-12 text-center text-sysMuted">
             <ShieldCheck className="w-10 h-10 text-sysHealthy mx-auto mb-3 opacity-80" />
             <h3 className="text-sm font-semibold text-sysText">No alerts found</h3>
@@ -176,16 +291,46 @@ export const Alerts = () => {
                     <Badge variant={alert.status} size="xs">
                       {alert.status}
                     </Badge>
+                    {(alert.mount || alert.metadata?.mount) && (
+                      <span className="px-2 py-0.5 rounded bg-sysSecondary border border-sysBorder font-mono text-[11px] text-sysAccent">
+                        {alert.mount || alert.metadata.mount}
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-sysMuted max-w-2xl">{alert.message}</p>
-                  <div className="flex items-center gap-3 text-[11px] text-sysMuted font-mono pt-1">
-                    <span>Host: {alert.machineId}</span>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-sysMuted font-mono pt-1">
+                    <span>
+                      Machine: <strong className="text-sysAccent">{alert.hostname || 'Unknown Machine'}</strong>
+                    </span>
+                    <span>•</span>
+                    <span>ID: {alert.machineId}</span>
+                    <span>•</span>
+                    <span>OS: {alert.operatingSystem || 'Unknown'}</span>
+                    {typeof (alert.metadata?.diskUsage ?? alert.metadata?.cpuUsage ?? alert.metadata?.ramUsage) === 'number' && (
+                      <>
+                        <span>•</span>
+                        <span>
+                          Value: {(alert.metadata?.diskUsage ?? alert.metadata?.cpuUsage ?? alert.metadata?.ramUsage).toFixed(1)}%
+                          {alert.severity === 'CRITICAL' && alert.metadata?.criticalThreshold
+                            ? ` (Threshold: ${alert.metadata.criticalThreshold}%)`
+                            : alert.metadata?.warningThreshold
+                              ? ` (Threshold: ${alert.metadata.warningThreshold}%)`
+                              : ''}
+                        </span>
+                      </>
+                    )}
                     <span>•</span>
                     <span>Created: {new Date(alert.createdAt).toLocaleString()}</span>
                     {alert.acknowledgedBy && (
                       <>
                         <span>•</span>
                         <span>Ack By: {alert.acknowledgedBy}</span>
+                      </>
+                    )}
+                    {alert.resolvedBy && (
+                      <>
+                        <span>•</span>
+                        <span>Resolved By: {alert.resolvedBy}</span>
                       </>
                     )}
                   </div>

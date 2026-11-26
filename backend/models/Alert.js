@@ -6,11 +6,24 @@ const alertSchema = new mongoose.Schema({
     required: true,
     index: true,
   },
+  hostname: {
+    type: String,
+    default: 'Unknown Machine',
+  },
+  operatingSystem: {
+    type: String,
+    default: 'Unknown',
+  },
   type: {
     type: String,
     required: true,
     // e.g. CPU_CRITICAL, CPU_WARNING, RAM_CRITICAL, RAM_WARNING,
     // DISK_CRITICAL, DISK_WARNING, AGENT_OFFLINE, LOG_CRITICAL_EVENT
+  },
+  // Distinct mount point for disk alerts (null for non-disk alerts)
+  mount: {
+    type: String,
+    default: null,
   },
   severity: {
     type: String,
@@ -59,7 +72,17 @@ const alertSchema = new mongoose.Schema({
 
 // Compound indexes for the most common query patterns
 alertSchema.index({ machineId: 1, status: 1 });
-alertSchema.index({ machineId: 1, type: 1, status: 1 }); // alert deduplication query
-alertSchema.index({ status: 1, createdAt: -1 });          // dashboard listing
+alertSchema.index({ machineId: 1, type: 1, mount: 1, status: 1 });
+alertSchema.index({ status: 1, createdAt: -1 });
+
+// Partial unique index: guarantees at most ONE active/acknowledged alert per (machineId, type, mount)
+// even under concurrent metric ingestion.
+alertSchema.index(
+  { machineId: 1, type: 1, mount: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: { $in: ['ACTIVE', 'ACKNOWLEDGED'] } },
+  }
+);
 
 module.exports = mongoose.model('Alert', alertSchema);

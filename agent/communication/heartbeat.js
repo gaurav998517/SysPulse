@@ -10,8 +10,9 @@ const sendHeartbeat = async () => {
     const staticInfo = await getStaticSystemInfo();
     const payload = {
       machineId: config.machineId,
-      hostname: config.hostname,
-      operatingSystem: staticInfo.distro || 'Windows',
+      hostname: staticInfo.hostname || config.hostname,
+      // Canonical OS label derived from os.platform() ('Windows' | 'macOS' | 'Linux')
+      operatingSystem: staticInfo.platformName || 'Unknown',
       systemInfo: {
         cpuModel: staticInfo.cpuModel,
         cores: staticInfo.cores,
@@ -19,11 +20,12 @@ const sendHeartbeat = async () => {
         platform: staticInfo.platform,
         arch: staticInfo.arch,
         release: staticInfo.release,
+        distro: staticInfo.distro,
       },
     };
 
     await postJson('/api/agent/heartbeat', payload);
-    logger.debug(`Heartbeat dispatched for ${config.machineId}`);
+    logger.debug(`Heartbeat dispatched for ${config.machineId} (${payload.operatingSystem})`);
   } catch (error) {
     logger.debug(`Heartbeat skipped or backend unreachable: ${error.message}`);
   }

@@ -3,12 +3,18 @@ const path = require('path');
 const config = require('../config');
 const logger = require('../utils/logger');
 
-let previousPosition = 0;
-let remainderBuffer = '';
+const MAX_LINES_PER_CYCLE = 100;
+const fileStates = new Map(); // filePath -> { position, remainder, missingWarned }
+
+let collectorStatus = {
+  lastCollectionTime: null,
+  lastError: null,
+  watchedFiles: [],
+};
 
 const parseSeverity = (line) => {
   const upper = line.toUpperCase();
-  if (upper.includes('CRITICAL')) return 'CRITICAL';
+  if (upper.includes('CRITICAL') || upper.includes('FATAL')) return 'CRITICAL';
   if (upper.includes('ERROR') || upper.includes('FAIL') || upper.includes('EXCEPTION')) return 'ERROR';
   if (upper.includes('WARN')) return 'WARNING';
   return 'INFO';
@@ -25,53 +31,84 @@ const extractLogTimestamp = (line) => {
   return null;
 };
 
-const collectNewApplicationLogs = () => {
-  const filePath = path.resolve(__dirname, '..', config.appLogPath);
+const getConfiguredLogPaths = () => {
+  const raw = process.env.APP_LOG_PATHS || config.appLogPath || './sample-app.log';
+  return raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => (path.isAbsolute(p) ? p : path.resolve(__dirname, '..', p)));
+};
+
+const readFileIncremental = (filePath) => {
   const collectedLogs = [];
+  let state = fileStates.get(filePath);
+  if (!state) {
+    state = { position: 0, remainder: '', missingWarned: false };
+    fileStates.set(filePath, state);
+  }
 
   if (!fs.existsSync(filePath)) {
-    // If test log file does not exist, create it with initial banner
-    try {
-      fs.writeFileSync(filePath, `[${new Date().toISOString()}] INFO: SysPulse sample application log initialized.\n`);
-      previousPosition = 0;
-    } catch (err) {
-      logger.warn(`Cannot create sample log file: ${err.message}`);
+    // Initialize default sample-app.log only if it is the configured default path
+    if (filePath.endsWith('sample-app.log')) {
+      try {
+        fs.writeFileSync(
+          filePath,
+          `[${new Date().toISOString()}] INFO: SysPulse application log watcher initialized.\n`
+        );
+        state.position = 0;
+        state.missingWarned = false;
+      } catch (err) {
+        if (!state.missingWarned) {
+          logger.warn(`Cannot create application log file (${filePath}): ${err.message}`);
+          state.missingWarned = true;
+        }
+        return [];
+      }
+    } else {
+      if (!state.missingWarned) {
+        logger.debug(`Configured log file not found (skipping gracefully): ${filePath}`);
+        state.missingWarned = true;
+      }
       return [];
     }
   }
 
+  state.missingWarned = false;
+
   try {
     const stats = fs.statSync(filePath);
 
-    // Handle file truncation / rotation
-    if (stats.size < previousPosition) {
-      logger.info('Log file truncation or rotation detected. Resetting file pointer.');
-      previousPosition = 0;
-      remainderBuffer = '';
+    // Handle file truncation / log rotation
+    if (stats.size < state.position) {
+      logger.info(`Log rotation/truncation detected on ${path.basename(filePath)}. Resetting pointer.`);
+      state.position = 0;
+      state.remainder = '';
     }
 
-    if (stats.size === previousPosition) {
-      return []; // No new bytes
+    if (stats.size === state.position) {
+      return [];
     }
 
-    const bytesToRead = stats.size - previousPosition;
+    // Cap single read to 256 KB to prevent unbounded memory consumption
+    const maxChunk = 256 * 1024;
+    const bytesToRead = Math.min(stats.size - state.position, maxChunk);
     const buffer = Buffer.alloc(bytesToRead);
 
     const fd = fs.openSync(filePath, 'r');
-    fs.readSync(fd, buffer, 0, bytesToRead, previousPosition);
+    fs.readSync(fd, buffer, 0, bytesToRead, state.position);
     fs.closeSync(fd);
 
-    previousPosition = stats.size;
+    state.position += bytesToRead;
 
-    const rawChunk = remainderBuffer + buffer.toString('utf-8');
+    const rawChunk = state.remainder + buffer.toString('utf-8');
     const lines = rawChunk.split(/\r?\n/);
-
-    // If the chunk doesn't end in newline, the last segment is incomplete
-    remainderBuffer = lines.pop();
+    state.remainder = lines.pop() || '';
 
     const now = new Date();
+    const boundedLines = lines.slice(0, MAX_LINES_PER_CYCLE);
 
-    for (const rawLine of lines) {
+    for (const rawLine of boundedLines) {
       const line = rawLine.trim();
       if (!line) continue;
 
@@ -91,13 +128,27 @@ const collectNewApplicationLogs = () => {
       });
     }
   } catch (error) {
+    collectorStatus.lastError = error.message;
     logger.warn(`Error reading application log file (${filePath}): ${error.message}`);
   }
 
   return collectedLogs;
 };
 
-// Helper to simulate/append test log lines into sample-app.log
+const collectNewApplicationLogs = () => {
+  const paths = getConfiguredLogPaths();
+  collectorStatus.watchedFiles = paths.map((p) => path.basename(p));
+  collectorStatus.lastCollectionTime = new Date().toISOString();
+  collectorStatus.lastError = null;
+
+  const allLogs = [];
+  for (const filePath of paths) {
+    const entries = readFileIncremental(filePath);
+    allLogs.push(...entries);
+  }
+  return allLogs;
+};
+
 const appendSampleLog = (message, severity = 'INFO') => {
   const filePath = path.resolve(__dirname, '..', config.appLogPath);
   const entry = `[${new Date().toISOString()}] ${severity.toUpperCase()}: ${message}\n`;
@@ -107,4 +158,5 @@ const appendSampleLog = (message, severity = 'INFO') => {
 module.exports = {
   collectNewApplicationLogs,
   appendSampleLog,
+  getAppLogCollectorStatus: () => ({ ...collectorStatus }),
 };

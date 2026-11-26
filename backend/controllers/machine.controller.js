@@ -1,5 +1,5 @@
 const Machine = require('../models/Machine');
-const { processHeartbeat } = require('../services/agent.service');
+const { processHeartbeat, decommissionMachine } = require('../services/agent.service');
 
 // POST /api/agent/heartbeat (Agent authenticated)
 const postHeartbeat = async (req, res) => {
@@ -24,10 +24,12 @@ const postHeartbeat = async (req, res) => {
       success: true,
       message: 'Heartbeat acknowledged',
       machineStatus: machine.status,
+      operatingSystem: machine.operatingSystem,
     });
   } catch (error) {
-    console.error('Heartbeat error:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    const status = error.statusCode || 500;
+    if (status >= 500) console.error('Heartbeat error:', error);
+    return res.status(status).json({ success: false, message: error.message });
   }
 };
 
@@ -47,13 +49,20 @@ const getMachines = async (req, res) => {
 // GET /api/machines/status
 const getMachineStatus = async (req, res) => {
   try {
-    const machine = await Machine.findOne().sort({ lastHeartbeat: -1 });
+    const { machineId } = req.query;
+    // Prefer explicit machineId, otherwise prefer ONLINE machine, then most recent
+    let machine = machineId
+      ? await Machine.findOne({ machineId })
+      : await Machine.findOne({ status: 'ONLINE' }).sort({ lastHeartbeat: -1 })
+        || await Machine.findOne().sort({ lastHeartbeat: -1 });
+
     if (!machine) {
       return res.status(200).json({
         success: true,
         data: {
           status: 'OFFLINE',
           hostname: 'No Agent Registered',
+          operatingSystem: 'Unknown',
           lastHeartbeat: null,
         },
       });
@@ -68,8 +77,33 @@ const getMachineStatus = async (req, res) => {
   }
 };
 
+// DELETE /api/machines/:machineId (admin only)
+const deleteMachine = async (req, res) => {
+  try {
+    const { machineId } = req.params;
+    if (!machineId) {
+      return res.status(400).json({ success: false, message: 'machineId is required' });
+    }
+
+    const removedBy = req.user ? req.user.username : 'admin';
+    const removed = await decommissionMachine(machineId, removedBy);
+
+    if (!removed) {
+      return res.status(404).json({ success: false, message: `Machine '${machineId}' not found` });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Machine '${machineId}' decommissioned successfully`,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 module.exports = {
   postHeartbeat,
   getMachines,
   getMachineStatus,
+  deleteMachine,
 };

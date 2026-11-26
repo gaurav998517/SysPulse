@@ -3,12 +3,18 @@ const metricsService = require('../services/metrics.service');
 // POST /api/metrics (Agent authenticated)
 const postMetric = async (req, res) => {
   try {
-    const { machineId, cpuUsage, ramUsage, ramUsed, ramTotal, diskUsage, uptime } = req.body;
+    const { machineId, cpuUsage, ramUsage, diskUsage, diskDrives } = req.body;
 
-    if (!machineId || cpuUsage === undefined || ramUsage === undefined || diskUsage === undefined) {
+    const hasAnyMetric =
+      typeof cpuUsage === 'number' ||
+      typeof ramUsage === 'number' ||
+      typeof diskUsage === 'number' ||
+      (Array.isArray(diskDrives) && diskDrives.length > 0);
+
+    if (!machineId || !hasAnyMetric) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid payload: machineId, cpuUsage, ramUsage, and diskUsage are required',
+        message: 'Invalid payload: machineId and at least one valid metric (cpuUsage, ramUsage, diskUsage, or diskDrives) are required',
       });
     }
 
