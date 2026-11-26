@@ -1,0 +1,14 @@
+{
+  "name": "syspulse-agent",
+  "version": "1.0.0",
+  "description": "SysPulse Lightweight Windows System Monitoring Agent",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js",
+    "dev": "node --watch main.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "systeminformation": "^5.23.5"
+  }
+}
