@@ -1,22 +1,24 @@
 const express = require('express');
-const router = express.Router();
 const rateLimit = require('express-rate-limit');
+const router = express.Router();
 const { login, logout, getMe } = require('../controllers/auth.controller');
 const { protect } = require('../middleware/auth');
 
-const authLimiter = rateLimit({
+// ─── Strict rate limit on login to prevent brute-force attacks ────────────────
+const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 30, // Limit each IP to 30 requests per window
-  message: {
-    success: false,
-    message: 'Too many authentication attempts, please try again later',
-  },
+  max: 10, // max 10 login attempts per IP per window
   standardHeaders: true,
   legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many login attempts. Please wait 15 minutes before trying again.',
+  },
+  skipSuccessfulRequests: true, // Don't count successful logins
 });
 
-router.post('/login', authLimiter, login);
-router.post('/logout', logout);
+router.post('/login', loginLimiter, login);
+router.post('/logout', protect, logout);
 router.get('/me', protect, getMe);
 
 module.exports = router;

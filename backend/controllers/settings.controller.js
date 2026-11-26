@@ -1,5 +1,6 @@
 const { getThresholds, updateThresholds } = require('../services/alert.service');
 
+// GET /api/settings/thresholds
 const getThresholdSettings = (req, res) => {
   return res.status(200).json({
     success: true,
@@ -11,12 +12,14 @@ const getThresholdSettings = (req, res) => {
   });
 };
 
-const updateThresholdSettings = (req, res) => {
+// PUT /api/settings/thresholds (admin only)
+const updateThresholdSettings = async (req, res) => {
   try {
-    const updated = updateThresholds(req.body);
+    const updatedBy = req.user ? req.user.username : 'admin';
+    const updated = await updateThresholds(req.body, updatedBy);
     return res.status(200).json({
       success: true,
-      message: 'Thresholds updated successfully',
+      message: 'Alert thresholds updated and persisted successfully',
       data: updated,
     });
   } catch (error) {

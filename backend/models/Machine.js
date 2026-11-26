@@ -13,7 +13,7 @@ const machineSchema = new mongoose.Schema({
   },
   operatingSystem: {
     type: String,
-    default: 'Windows',
+    default: 'Unknown', // Set by agent from actual OS detection
   },
   systemInfo: {
     cpuModel: String,
@@ -37,5 +37,7 @@ const machineSchema = new mongoose.Schema({
     default: Date.now,
   },
 });
+
+machineSchema.index({ status: 1, lastHeartbeat: -1 });
 
 module.exports = mongoose.model('Machine', machineSchema);

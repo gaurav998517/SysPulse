@@ -5,19 +5,22 @@ const User = require('../models/User');
 
 const seedUsers = async () => {
   try {
-    const uri = process.env.MONGODB_URI;
-    if (!uri || uri.includes('your_username')) {
-      console.log('[Seed] Notice: MONGODB_URI not yet configured in backend/.env. Skipping seed until Atlas URI is provided.');
+    if (mongoose.connection.readyState !== 1) {
+      console.log('[Seed] Skipping seed — database not connected.');
       return;
     }
 
-    if (mongoose.connection.readyState === 0) {
-      await mongoose.connect(uri);
-      console.log('[Seed] Connected to MongoDB.');
+    // Passwords are read from environment variables.
+    // .env.example documents the defaults; production deployments must set unique passwords.
+    const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@SysPulse2026';
+    const viewerPassword = process.env.VIEWER_PASSWORD || 'Viewer@SysPulse2026';
+
+    if (!process.env.ADMIN_PASSWORD) {
+      console.warn('[Seed] ADMIN_PASSWORD not set in .env — using default development password. Change this for production!');
     }
 
-    const adminHash = await bcrypt.hash('Admin@SysPulse2026', 10);
-    const viewerHash = await bcrypt.hash('Viewer@SysPulse2026', 10);
+    const adminHash = await bcrypt.hash(adminPassword, 12);
+    const viewerHash = await bcrypt.hash(viewerPassword, 12);
 
     const users = [
       {
@@ -55,7 +58,9 @@ const seedUsers = async () => {
 };
 
 if (require.main === module) {
-  seedUsers().then(() => process.exit(0));
+  // When run directly: node scripts/seed.js
+  const { connectDB } = require('../config/database');
+  connectDB().then(() => seedUsers()).then(() => process.exit(0));
 }
 
 module.exports = { seedUsers };

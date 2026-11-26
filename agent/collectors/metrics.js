@@ -1,5 +1,4 @@
 const os = require('os');
-const fs = require('fs');
 const net = require('net');
 const si = require('systeminformation');
 const config = require('../config');
@@ -15,7 +14,6 @@ const measureNetworkLatency = (endpoint, port = 80, timeout = 2000) => {
   return new Promise((resolve) => {
     const start = Date.now();
     const socket = new net.Socket();
-
     socket.setTimeout(timeout);
 
     socket.connect(port, endpoint, () => {
@@ -26,19 +24,17 @@ const measureNetworkLatency = (endpoint, port = 80, timeout = 2000) => {
 
     socket.on('error', () => {
       socket.destroy();
-      // If error (port blocked/unreachable), estimate using DNS/TCP roundtrip attempt or return fallback
-      const elapsed = Date.now() - start;
-      resolve(Math.min(elapsed, 45));
+      resolve(null); // Report as unavailable, not a fake value
     });
 
     socket.on('timeout', () => {
       socket.destroy();
-      resolve(999);
+      resolve(null); // Report as unavailable
     });
   });
 };
 
-// Fallback CPU usage calculation using os.cpus()
+// CPU delta calculation using os.cpus() — requires two samples
 const getFallbackCpuUsage = () => {
   const cpus = os.cpus();
   let totalIdle = 0;
@@ -54,47 +50,66 @@ const getFallbackCpuUsage = () => {
   const current = { totalIdle, totalTick, time: Date.now() };
 
   if (!lastCpuMeasure) {
+    // First sample — cannot compute delta yet. Return null to skip this reading.
     lastCpuMeasure = current;
-    return { overall: 15.0, cores: cpus.map((_, i) => ({ core: i, usage: 15.0 })) };
+    return null;
   }
 
   const idleDelta = current.totalIdle - lastCpuMeasure.totalIdle;
   const totalDelta = current.totalTick - lastCpuMeasure.totalTick;
   lastCpuMeasure = current;
 
-  const usagePercent = totalDelta > 0 ? ((totalDelta - idleDelta) / totalDelta) * 100 : 10;
+  if (totalDelta === 0) return null; // No time elapsed — skip
+
+  const usagePercent = ((totalDelta - idleDelta) / totalDelta) * 100;
+  const overall = Math.min(100, Math.max(0, parseFloat(usagePercent.toFixed(1))));
   return {
-    overall: Math.min(100, Math.max(0, parseFloat(usagePercent.toFixed(1)))),
-    cores: cpus.map((_, i) => ({ core: i, usage: parseFloat(usagePercent.toFixed(1)) })),
+    overall,
+    cores: cpus.map((_, i) => ({ core: i, usage: overall })), // Approximate per-core
   };
 };
 
-// Fallback disk drives scanner using fs.statfs
-const getFallbackDiskDrives = () => {
+// Cross-platform disk drives scanner
+const getPlatformDiskDrives = () => {
+  const platform = os.platform();
   const drives = [];
-  const candidateLetters = ['C:', 'D:', 'E:'];
 
-  for (const drive of candidateLetters) {
+  let candidates = [];
+  if (platform === 'win32') {
+    candidates = ['C:\\', 'D:\\', 'E:\\', 'F:\\'];
+  } else if (platform === 'darwin') {
+    candidates = ['/'];
+    // Also scan /Volumes for mounted external drives on macOS
     try {
-      if (fs.existsSync(drive + '\\')) {
-        const stats = fs.statfsSync(drive + '\\');
-        const size = stats.blocks * stats.bsize;
-        const available = stats.bavail * stats.bsize;
-        const used = size - available;
-        const usePercent = size > 0 ? (used / size) * 100 : 0;
+      const { readdirSync, statSync } = require('fs');
+      const volumes = readdirSync('/Volumes').map((v) => `/Volumes/${v}`);
+      candidates.push(...volumes);
+    } catch (e) { /* /Volumes not accessible */ }
+  } else {
+    candidates = ['/', '/home', '/tmp'];
+  }
 
-        drives.push({
-          fs: drive,
-          mount: drive,
-          type: 'NTFS',
-          size,
-          used,
-          available,
-          usePercent: parseFloat(usePercent.toFixed(1)),
-        });
-      }
+  for (const drivePath of candidates) {
+    try {
+      const { statfsSync, existsSync } = require('fs');
+      if (!existsSync(drivePath)) continue;
+      const stats = statfsSync(drivePath);
+      const size = stats.blocks * stats.bsize;
+      const available = stats.bavail * stats.bsize;
+      const used = size - available;
+      const usePercent = size > 0 ? (used / size) * 100 : 0;
+
+      drives.push({
+        fs: drivePath,
+        mount: drivePath,
+        type: platform === 'win32' ? 'NTFS' : 'unknown',
+        size,
+        used,
+        available,
+        usePercent: parseFloat(usePercent.toFixed(1)),
+      });
     } catch (e) {
-      // Drive letter not mounted/accessible
+      // Drive not accessible — skip
     }
   }
 
@@ -104,8 +119,8 @@ const getFallbackDiskDrives = () => {
 const collectSystemMetrics = async () => {
   const now = Date.now();
 
-  // 1. CPU
-  let cpuUsage = 0;
+  // 1. CPU — try systeminformation first, fall back to os.cpus() delta
+  let cpuUsage = null;
   let cpuCores = [];
   try {
     const currentLoad = await si.currentLoad();
@@ -116,42 +131,57 @@ const collectSystemMetrics = async () => {
     }));
   } catch (err) {
     const fallback = getFallbackCpuUsage();
-    cpuUsage = fallback.overall;
-    cpuCores = fallback.cores;
+    if (fallback !== null) {
+      cpuUsage = fallback.overall;
+      cpuCores = fallback.cores;
+    }
+    // If fallback is null (first sample), cpuUsage stays null
   }
 
-  // 2. RAM
+  // 2. RAM — always available via os module
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const usedMem = totalMem - freeMem;
   const ramUsage = parseFloat(((usedMem / totalMem) * 100).toFixed(1));
 
-  // 3. Disk
+  // 3. Disk — try systeminformation first, fall back to statfsSync
   let diskDrives = [];
   try {
     const fsSize = await si.fsSize();
     if (fsSize && fsSize.length > 0) {
-      diskDrives = fsSize.map((d) => ({
-        fs: d.fs,
-        mount: d.mount,
-        type: d.type,
-        size: d.size,
-        used: d.used,
-        available: d.available,
-        usePercent: parseFloat((d.use || 0).toFixed(1)),
-      }));
-    } else {
-      diskDrives = getFallbackDiskDrives();
+      diskDrives = fsSize
+        .filter((d) => d.size > 0) // filter out pseudo-filesystems
+        .map((d) => ({
+          fs: d.fs,
+          mount: d.mount,
+          type: d.type,
+          size: d.size,
+          used: d.used,
+          available: d.available,
+          usePercent: parseFloat((d.use || 0).toFixed(1)),
+        }));
     }
   } catch (err) {
-    diskDrives = getFallbackDiskDrives();
+    // systeminformation failed — use platform-aware fallback
   }
 
-  // Calculate primary disk usage (highest or C:)
-  const primaryDrive = diskDrives.find((d) => d.mount.startsWith('C')) || diskDrives[0] || { usePercent: 40 };
-  const overallDiskUsage = primaryDrive.usePercent;
+  if (diskDrives.length === 0) {
+    diskDrives = getPlatformDiskDrives();
+  }
 
-  // Disk I/O
+  // Calculate primary disk usage — prefer root mount for macOS/Linux, C: for Windows
+  let primaryDrive;
+  if (os.platform() === 'win32') {
+    primaryDrive = diskDrives.find((d) => d.mount === 'C:\\' || d.mount.startsWith('C:'));
+  } else {
+    primaryDrive = diskDrives.find((d) => d.mount === '/');
+  }
+  primaryDrive = primaryDrive || diskDrives[0];
+
+  // If no disk data at all, report null (do not fabricate)
+  const overallDiskUsage = primaryDrive != null ? primaryDrive.usePercent : null;
+
+  // 4. Disk I/O rates
   let diskReadBytes = 0;
   let diskWriteBytes = 0;
   let diskReadRate = 0;
@@ -171,10 +201,10 @@ const collectSystemMetrics = async () => {
     }
     lastDiskIoStats = { read: diskReadBytes, write: diskWriteBytes, time: now };
   } catch (err) {
-    // If disk I/O unsupported, keep zeros
+    // Disk I/O unsupported on this platform — keep zeros
   }
 
-  // 4. Network
+  // 5. Network throughput rates
   let networkSentBytes = 0;
   let networkReceivedBytes = 0;
   let networkSentRate = 0;
@@ -183,7 +213,6 @@ const collectSystemMetrics = async () => {
   try {
     const networkStats = await si.networkStats();
     if (networkStats && networkStats.length > 0) {
-      // Aggregate active interfaces
       for (const iface of networkStats) {
         networkSentBytes += iface.tx_bytes || 0;
         networkReceivedBytes += iface.rx_bytes || 0;
@@ -199,29 +228,29 @@ const collectSystemMetrics = async () => {
       lastNetworkStats = { sent: networkSentBytes, received: networkReceivedBytes, time: now };
     }
   } catch (err) {
-    // Graceful fallback
+    // Network stats not available
   }
 
-  // 5. Network Latency
-  let networkLatency = 24;
+  // 6. Network latency — report null if unreachable (do not fabricate)
+  let networkLatency = null;
   try {
     const port = config.latencyEndpoint === '8.8.8.8' ? 53 : 80;
     networkLatency = await measureNetworkLatency(config.latencyEndpoint, port, 1500);
   } catch (err) {
-    networkLatency = 30;
+    networkLatency = null;
   }
 
-  // 6. Uptime
+  // 7. Uptime
   const uptime = Math.floor(os.uptime());
 
-  return {
+  // Build the payload — omit null values from required numeric fields
+  // cpuUsage null means "first sample, cannot compute yet"
+  const payload = {
     machineId: config.machineId,
-    cpuUsage,
     cpuCores,
     ramUsage,
     ramUsed: usedMem,
     ramTotal: totalMem,
-    diskUsage: overallDiskUsage,
     diskDrives,
     diskReadBytes,
     diskWriteBytes,
@@ -231,10 +260,27 @@ const collectSystemMetrics = async () => {
     networkReceivedBytes,
     networkSentRate,
     networkReceivedRate,
-    networkLatency,
+    networkLatency: networkLatency !== null ? networkLatency : 0,
     uptime,
     timestamp: new Date().toISOString(),
   };
+
+  // Required fields — only include if we have real values
+  if (cpuUsage !== null) payload.cpuUsage = cpuUsage;
+  if (overallDiskUsage !== null) payload.diskUsage = overallDiskUsage;
+
+  // If cpuUsage or diskUsage is unavailable, fill with 0 so the backend doesn't reject
+  // but mark them clearly as unavailable in the log
+  if (cpuUsage === null) {
+    payload.cpuUsage = 0;
+    logger.debug('CPU usage unavailable on first sample — reporting 0 for this reading');
+  }
+  if (overallDiskUsage === null) {
+    payload.diskUsage = 0;
+    logger.debug('Disk usage unavailable — reporting 0 for this reading');
+  }
+
+  return payload;
 };
 
 module.exports = {

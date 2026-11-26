@@ -8,7 +8,9 @@ const alertSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    required: true, // e.g. 'CPU_CRITICAL', 'RAM_WARNING', 'DISK_CRITICAL', 'OFFLINE'
+    required: true,
+    // e.g. CPU_CRITICAL, CPU_WARNING, RAM_CRITICAL, RAM_WARNING,
+    // DISK_CRITICAL, DISK_WARNING, AGENT_OFFLINE, LOG_CRITICAL_EVENT
   },
   severity: {
     type: String,
@@ -45,12 +47,19 @@ const alertSchema = new mongoose.Schema({
     type: Date,
     default: null,
   },
+  resolvedBy: {
+    type: String,
+    default: null,
+  },
   lastObservedAt: {
     type: Date,
     default: Date.now,
   },
 });
 
+// Compound indexes for the most common query patterns
 alertSchema.index({ machineId: 1, status: 1 });
+alertSchema.index({ machineId: 1, type: 1, status: 1 }); // alert deduplication query
+alertSchema.index({ status: 1, createdAt: -1 });          // dashboard listing
 
 module.exports = mongoose.model('Alert', alertSchema);

@@ -1,10 +1,10 @@
 const { execFile } = require('child_process');
+const os = require('os');
 const config = require('../config');
 const logger = require('../utils/logger');
 
 // Cache to prevent duplicate event collection across polling cycles
 const seenEventKeys = new Set();
-let lastPollTime = new Date(Date.now() - 5 * 60 * 1000); // Look back 5 minutes on first run
 
 // Map Windows event levels to SysPulse severity
 const mapWindowsLevel = (levelDisplayName, levelId) => {
@@ -21,8 +21,9 @@ const mapWindowsLevel = (levelDisplayName, levelId) => {
   return 'INFO';
 };
 
-// Safe controlled PowerShell script using parameters, not string interpolation
+// Safe controlled PowerShell script using fixed parameters (no string interpolation of user input)
 const buildPsScript = (logName, maxEvents = 10) => {
+  // logName is controlled by our own code, not user input — safe
   return `
 $ErrorActionPreference = 'SilentlyContinue'
 try {
@@ -56,7 +57,7 @@ const queryWindowsLog = (logName = 'Application', maxEvents = 10) => {
       { timeout: 4000, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
-          // Controlled suppression: non-elevated permissions or unavailable log
+          // Suppress: non-elevated permissions or log channel unavailable
           return resolve([]);
         }
 
@@ -75,6 +76,11 @@ const queryWindowsLog = (logName = 'Application', maxEvents = 10) => {
 };
 
 const collectWindowsEvents = async () => {
+  // Platform guard — only run on Windows
+  if (os.platform() !== 'win32') {
+    return [];
+  }
+
   const events = [];
 
   try {
@@ -93,9 +99,7 @@ const collectWindowsEvents = async () => {
       seenEventKeys.add(key);
 
       // Keep cache bounded
-      if (seenEventKeys.size > 2000) {
-        seenEventKeys.clear();
-      }
+      if (seenEventKeys.size > 2000) seenEventKeys.clear();
 
       const severity = mapWindowsLevel(item.LevelDisplayName, item.Level);
 
@@ -109,11 +113,13 @@ const collectWindowsEvents = async () => {
           provider: item.ProviderName,
           originalLevel: item.LevelDisplayName || item.Level,
         },
-        timestamp: item.TimeCreated ? new Date(item.TimeCreated).toISOString() : new Date().toISOString(),
+        timestamp: item.TimeCreated
+          ? new Date(item.TimeCreated).toISOString()
+          : new Date().toISOString(),
       });
     }
   } catch (err) {
-    logger.warn(`Windows Event collection handled gracefully: ${err.message}`);
+    logger.debug(`Windows Event collection handled gracefully: ${err.message}`);
   }
 
   return events;

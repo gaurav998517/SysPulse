@@ -28,7 +28,7 @@ import { StatCard } from '../components/common/StatCard';
 import { Badge } from '../components/common/Badge';
 
 export const Overview = () => {
-  const { latestMetric, metricHistory, liveLogs, machineStatus, alerts } = useSocket();
+  const { latestMetric, metricHistory, liveLogs, machineStatus, alerts, isStale } = useSocket();
   const [historyData, setHistoryData] = useState([]);
   const [timeFilter, setTimeFilter] = useState('10m'); // '10m', '1h', '24h'
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
@@ -67,10 +67,13 @@ export const Overview = () => {
         }))
       : historyData;
 
-  const currentCpu = latestMetric ? latestMetric.cpuUsage : 0;
-  const currentRam = latestMetric ? latestMetric.ramUsage : 0;
-  const currentDisk = latestMetric ? latestMetric.diskUsage : 0;
-  const currentLatency = latestMetric ? latestMetric.networkLatency : 0;
+  const currentCpu = latestMetric?.cpuUsage ?? null;
+  const currentRam = latestMetric?.ramUsage ?? null;
+  const currentDisk = latestMetric?.diskUsage ?? null;
+  const currentLatency = latestMetric?.networkLatency ?? null;
+
+  // Helper: show '—' until first metric arrives instead of 0
+  const fmt = (val, decimals = 1) => (val === null || val === undefined ? '—' : val.toFixed(decimals));
 
   const getStatus = (val, warn = 75, crit = 90) => {
     if (val >= crit) return 'critical';
@@ -95,9 +98,23 @@ export const Overview = () => {
   };
 
   const isOnline = machineStatus?.status === 'ONLINE';
+  const hasData = latestMetric !== null;
 
   return (
     <div className="space-y-6">
+      {/* Stale / Connecting banner */}
+      {isStale && (
+        <div className="bg-yellow-500/10 border border-yellow-500/40 rounded-xl px-4 py-2.5 flex items-center gap-2 text-xs text-yellow-400">
+          <Clock className="w-3.5 h-3.5 flex-shrink-0" />
+          <span>Connection lost — displaying last known metrics. Live data will resume automatically when the agent reconnects.</span>
+        </div>
+      )}
+      {!isStale && !latestMetric && (
+        <div className="bg-sky-500/10 border border-sky-500/30 rounded-xl px-4 py-2.5 flex items-center gap-2 text-xs text-sky-400">
+          <RefreshCw className="w-3.5 h-3.5 flex-shrink-0 animate-spin" />
+          <span>Waiting for the first telemetry packet from the monitoring agent…</span>
+        </div>
+      )}
       {/* Top Node Banner */}
       <div className="bg-sysCard border border-sysBorder rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm">
         <div className="flex items-center gap-4">
@@ -107,15 +124,15 @@ export const Overview = () => {
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-lg font-bold text-sysText">
-                {machineStatus?.hostname || 'Windows Primary Host'}
+                {machineStatus?.hostname || 'No Agent Connected'}
               </h2>
               <Badge variant={isOnline ? 'ONLINE' : 'OFFLINE'}>
                 {isOnline ? 'ONLINE' : 'OFFLINE'}
               </Badge>
             </div>
             <p className="text-xs text-sysMuted mt-0.5">
-              OS: {machineStatus?.systemInfo?.distro || machineStatus?.operatingSystem || 'Microsoft Windows'} •
-              Cores: {machineStatus?.systemInfo?.cores || '12'} • RAM: {formatBytes(machineStatus?.systemInfo?.totalMemory || 8589934592)}
+              OS: {machineStatus?.systemInfo?.distro || machineStatus?.operatingSystem || 'Unknown'} •
+              Cores: {machineStatus?.systemInfo?.cores ?? '—'} • RAM: {machineStatus?.systemInfo?.totalMemory ? formatBytes(machineStatus.systemInfo.totalMemory) : '—'}
             </p>
           </div>
         </div>
@@ -124,14 +141,14 @@ export const Overview = () => {
           <div>
             <span className="block text-[10px] uppercase font-semibold text-sysMuted">Uptime</span>
             <span className="font-mono text-sysText font-medium">
-              {latestMetric ? formatUptime(latestMetric.uptime) : '0h 0m'}
+              {latestMetric ? formatUptime(latestMetric.uptime) : '—'}
             </span>
           </div>
           <div className="h-7 w-[1px] bg-sysBorder" />
           <div>
             <span className="block text-[10px] uppercase font-semibold text-sysMuted">Network Latency</span>
             <span className="font-mono text-sysAccent font-medium">
-              {currentLatency} ms
+              {currentLatency !== null ? `${currentLatency} ms` : '— ms'}
             </span>
           </div>
           <div className="h-7 w-[1px] bg-sysBorder" />
@@ -146,41 +163,41 @@ export const Overview = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           title="CPU Utilization"
-          value={currentCpu.toFixed(1)}
-          unit="%"
+          value={fmt(currentCpu)}
+          unit={currentCpu !== null ? '%' : ''}
           icon={Cpu}
-          status={getStatus(currentCpu, 75, 90)}
-          progress={currentCpu}
-          subtitle={latestMetric?.cpuCores ? `${latestMetric.cpuCores.length} logical cores` : 'Telemetry active'}
+          status={currentCpu !== null ? getStatus(currentCpu, 75, 90) : 'neutral'}
+          progress={currentCpu ?? 0}
+          subtitle={latestMetric?.cpuCores ? `${latestMetric.cpuCores.length} logical cores` : 'Awaiting agent…'}
         />
 
         <StatCard
           title="Memory Utilization"
-          value={currentRam.toFixed(1)}
-          unit="%"
+          value={fmt(currentRam)}
+          unit={currentRam !== null ? '%' : ''}
           icon={Activity}
-          status={getStatus(currentRam, 80, 90)}
-          progress={currentRam}
-          subtitle={latestMetric ? `${formatBytes(latestMetric.ramUsed)} / ${formatBytes(latestMetric.ramTotal)}` : 'Scanning...'}
+          status={currentRam !== null ? getStatus(currentRam, 80, 90) : 'neutral'}
+          progress={currentRam ?? 0}
+          subtitle={latestMetric ? `${formatBytes(latestMetric.ramUsed)} / ${formatBytes(latestMetric.ramTotal)}` : 'Awaiting agent…'}
         />
 
         <StatCard
           title="Primary Disk Storage"
-          value={currentDisk.toFixed(1)}
-          unit="%"
+          value={fmt(currentDisk)}
+          unit={currentDisk !== null ? '%' : ''}
           icon={HardDrive}
-          status={getStatus(currentDisk, 85, 95)}
-          progress={currentDisk}
-          subtitle={latestMetric?.diskDrives?.[0] ? `${latestMetric.diskDrives[0].mount} volume` : 'Local Drives'}
+          status={currentDisk !== null ? getStatus(currentDisk, 85, 95) : 'neutral'}
+          progress={currentDisk ?? 0}
+          subtitle={latestMetric?.diskDrives?.[0] ? `${latestMetric.diskDrives[0].mount} volume` : 'Awaiting agent…'}
         />
 
         <StatCard
           title="Network Throughput"
-          value={latestMetric ? formatBytes(latestMetric.networkReceivedRate || 0) : '0 B'}
-          unit="/s"
+          value={latestMetric ? formatBytes(latestMetric.networkReceivedRate || 0) : '—'}
+          unit={latestMetric ? '/s' : ''}
           icon={Wifi}
           status="neutral"
-          subtitle={latestMetric ? `Tx: ${formatBytes(latestMetric.networkSentRate || 0)}/s` : 'Aggregating interfaces'}
+          subtitle={latestMetric ? `Tx: ${formatBytes(latestMetric.networkSentRate || 0)}/s` : 'Awaiting agent…'}
         />
       </div>
 
@@ -401,7 +418,7 @@ export const Overview = () => {
                 <FileText className="w-4 h-4 text-sysAccent" />
                 Live Log Stream
               </h3>
-              <p className="text-xs text-sysMuted">Real-time application & Windows event feed</p>
+              <p className="text-xs text-sysMuted">Real-time application &amp; system event feed</p>
             </div>
           </div>
 

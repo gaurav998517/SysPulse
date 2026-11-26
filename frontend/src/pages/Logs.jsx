@@ -222,6 +222,8 @@ export const Logs = () => {
               <option value="all">All Sources</option>
               <option value="application">Application</option>
               <option value="windows">Windows Events</option>
+              <option value="macos">macOS Logs</option>
+              <option value="system">System</option>
             </select>
           </div>
 

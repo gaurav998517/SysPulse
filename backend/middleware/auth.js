@@ -11,27 +11,36 @@ const protect = async (req, res, next) => {
   if (!token) {
     return res.status(401).json({
       success: false,
-      message: 'Not authorized, no token provided',
+      message: 'Not authorized: no token provided',
     });
   }
 
+  // JWT_SECRET is guaranteed to exist — validated at startup
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'syspulse_default_jwt_secret');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(decoded.id).select('-passwordHash');
 
     if (!user) {
       return res.status(401).json({
         success: false,
-        message: 'User no longer exists',
+        message: 'Not authorized: user no longer exists',
       });
     }
 
     req.user = user;
     next();
   } catch (error) {
+    if (error.name === 'TokenExpiredError') {
+      return res.status(401).json({
+        success: false,
+        message: 'Session expired — please sign in again',
+        code: 'TOKEN_EXPIRED',
+      });
+    }
     return res.status(401).json({
       success: false,
-      message: 'Invalid or expired token',
+      message: 'Not authorized: invalid token',
+      code: 'TOKEN_INVALID',
     });
   }
 };
@@ -41,7 +50,7 @@ const requireRole = (...roles) => {
     if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
-        message: `Forbidden: role '${req.user ? req.user.role : 'anonymous'}' is not authorized to perform this action`,
+        message: `Forbidden: role '${req.user ? req.user.role : 'anonymous'}' cannot perform this action`,
       });
     }
     next();

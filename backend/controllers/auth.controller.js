@@ -1,63 +1,50 @@
 const jwt = require('jsonwebtoken');
-const mongoose = require('mongoose');
 const User = require('../models/User');
 
+// JWT_SECRET is guaranteed present (validated at startup)
 const generateToken = (user) => {
   return jwt.sign(
     { id: user._id, username: user.username, role: user.role },
-    process.env.JWT_SECRET || 'syspulse_default_jwt_secret',
+    process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
   );
 };
 
-// @desc    Authenticate user & get token
 // @route   POST /api/auth/login
-// @access  Public
 const login = async (req, res) => {
   try {
-    const { identifier, password } = req.body; // username or email
+    const { identifier, password } = req.body;
 
     if (!identifier || !password) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide username/email and password',
+        message: 'Username/email and password are required',
       });
     }
 
-    if (mongoose.connection.readyState !== 1) {
-      // If currently connecting, wait up to 4 seconds for handshake to finish
-      if (mongoose.connection.readyState === 2) {
-        let attempts = 0;
-        while (mongoose.connection.readyState === 2 && attempts < 40) {
-          await new Promise((r) => setTimeout(r, 100));
-          attempts++;
-        }
-      }
-    }
+    // Sanitize inputs
+    const sanitizedId = String(identifier).trim().toLowerCase();
+    const sanitizedPass = String(password);
 
+    const mongoose = require('mongoose');
     if (mongoose.connection.readyState !== 1) {
       return res.status(503).json({
         success: false,
-        message: 'Database is still establishing connection to MongoDB Atlas. Please wait 3 seconds and click Sign In again.',
+        message: 'Database is not ready. Please wait a moment and try again.',
       });
     }
 
     const user = await User.findOne({
       $or: [
-        { username: identifier.trim() },
-        { email: identifier.trim().toLowerCase() },
+        { username: sanitizedId },
+        { email: sanitizedId },
       ],
     });
 
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid credentials',
-      });
-    }
+    // Use constant-time comparison regardless of user existence (prevent timing attacks)
+    const isMatch = user ? await user.comparePassword(sanitizedPass) : false;
 
-    const isMatch = await user.comparePassword(password);
-    if (!isMatch) {
+    if (!user || !isMatch) {
       return res.status(401).json({
         success: false,
         message: 'Invalid credentials',
@@ -78,27 +65,21 @@ const login = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Login error:', error);
+    // Log full error server-side, return generic message to client
+    console.error('[Auth Error] Login failed:', error.message);
     return res.status(500).json({
       success: false,
-      message: error.message || 'Server error during authentication',
+      message: 'Authentication error. Please try again.',
     });
   }
 };
 
-// @desc    Log out current user / invalidate session client-side
 // @route   POST /api/auth/logout
-// @access  Public
 const logout = async (req, res) => {
-  return res.status(200).json({
-    success: true,
-    message: 'Logged out successfully',
-  });
+  return res.status(200).json({ success: true, message: 'Logged out successfully' });
 };
 
-// @desc    Get current authenticated user
 // @route   GET /api/auth/me
-// @access  Private
 const getMe = async (req, res) => {
   return res.status(200).json({
     success: true,

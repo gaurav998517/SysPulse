@@ -8,42 +8,67 @@ const computeFingerprint = (log) => {
   return crypto.createHash('sha256').update(content).digest('hex');
 };
 
+// Escape special regex characters to prevent ReDoS attacks
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// ─── Efficient bulk log ingestion with DB-level deduplication ────────────────
 const ingestLogsBatch = async (logs = []) => {
   if (!Array.isArray(logs) || logs.length === 0) {
     return { ingested: 0, duplicates: 0 };
   }
 
-  let ingestedCount = 0;
-  let duplicateCount = 0;
+  // 1. Compute fingerprints for all incoming logs
+  const enriched = logs.map((item) => ({
+    ...item,
+    fingerprint: item.logFingerprint || computeFingerprint(item),
+  }));
 
-  for (const item of logs) {
-    const fingerprint = item.logFingerprint || computeFingerprint(item);
+  // 2. Batch-query all existing fingerprints in one DB round-trip
+  const incomingFingerprints = enriched.map((e) => e.fingerprint);
+  const existingDocs = await Log.find(
+    { logFingerprint: { $in: incomingFingerprints } },
+    { logFingerprint: 1 }
+  ).lean();
+  const existingSet = new Set(existingDocs.map((d) => d.logFingerprint));
 
-    // Deduplication check
-    const existing = await Log.findOne({ logFingerprint: fingerprint });
-    if (existing) {
-      duplicateCount++;
-      continue;
+  // 3. Filter to only new logs
+  const newLogs = enriched.filter((e) => !existingSet.has(e.fingerprint));
+  const duplicateCount = enriched.length - newLogs.length;
+
+  if (newLogs.length === 0) {
+    return { ingested: 0, duplicates: duplicateCount };
+  }
+
+  // 4. Build MongoDB documents
+  const docs = newLogs.map((item) => ({
+    machineId: item.machineId,
+    source: item.source || 'application',
+    severity: item.severity || 'INFO',
+    message: item.message,
+    eventId: item.eventId || null,
+    logFingerprint: item.fingerprint,
+    metadata: item.metadata || {},
+    timestamp: item.timestamp ? new Date(item.timestamp) : new Date(),
+  }));
+
+  // 5. Bulk insert with ordered:false so duplicates don't block the whole batch
+  let insertedDocs = [];
+  try {
+    const result = await Log.insertMany(docs, { ordered: false });
+    insertedDocs = result;
+  } catch (bulkError) {
+    // E11000 = duplicate key error — some docs were already inserted by concurrent request
+    if (bulkError.code === 11000 || bulkError.name === 'BulkWriteError') {
+      insertedDocs = bulkError.insertedDocs || [];
+    } else {
+      throw bulkError;
     }
+  }
 
-    const logEntry = new Log({
-      machineId: item.machineId,
-      source: item.source || 'application',
-      severity: item.severity || 'INFO',
-      message: item.message,
-      eventId: item.eventId || null,
-      logFingerprint: fingerprint,
-      metadata: item.metadata || {},
-      timestamp: item.timestamp ? new Date(item.timestamp) : new Date(),
-    });
-
-    await logEntry.save();
-    ingestedCount++;
-
-    // Broadcast individual new log to dashboard
+  // 6. Broadcast each new log to dashboard and trigger critical alerts
+  for (const logEntry of insertedDocs) {
     broadcastEvent('new-log', logEntry);
 
-    // If critical log, immediately generate an alert
     if (logEntry.severity === 'CRITICAL') {
       await createAlert({
         machineId: logEntry.machineId,
@@ -55,9 +80,10 @@ const ingestLogsBatch = async (logs = []) => {
     }
   }
 
-  return { ingested: ingestedCount, duplicates: duplicateCount };
+  return { ingested: insertedDocs.length, duplicates: duplicateCount };
 };
 
+// ─── Query logs with pagination ───────────────────────────────────────────────
 const getLogs = async ({
   machineId,
   source,
@@ -73,7 +99,9 @@ const getLogs = async ({
   if (severity && severity !== 'all') query.severity = severity;
 
   if (search && search.trim() !== '') {
-    query.message = { $regex: search.trim(), $options: 'i' };
+    // Escape user input to prevent ReDoS
+    const escaped = escapeRegex(search.trim());
+    query.message = { $regex: escaped, $options: 'i' };
   }
 
   const pageNum = Math.max(1, parseInt(page, 10));
@@ -81,7 +109,7 @@ const getLogs = async ({
   const skip = (pageNum - 1) * limitNum;
 
   const [logs, total] = await Promise.all([
-    Log.find(query).sort({ timestamp: -1 }).skip(skip).limit(limitNum),
+    Log.find(query).sort({ timestamp: -1 }).skip(skip).limit(limitNum).lean(),
     Log.countDocuments(query),
   ]);
 

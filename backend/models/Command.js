@@ -41,12 +41,21 @@ const commandSchema = new mongoose.Schema({
   },
   expiresAt: {
     type: Date,
-    default: () => new Date(Date.now() + 5 * 60 * 1000), // 5 minutes expiration
+    default: () => new Date(Date.now() + 5 * 60 * 1000), // 5 minutes
+  },
+  startedAt: {
+    type: Date,
+    default: null,
   },
   completedAt: {
     type: Date,
     default: null,
   },
 });
+
+// Compound indexes for agent polling and deduplication queries
+commandSchema.index({ machineId: 1, status: 1 });
+commandSchema.index({ machineId: 1, commandType: 1, status: 1 });
+commandSchema.index({ machineId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Command', commandSchema);

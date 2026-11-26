@@ -11,14 +11,15 @@ const { collectSystemMetrics } = require('../collectors/metrics');
 const { getQueueSize } = require('./sender');
 
 let pollTimer = null;
+let isPolling = false; // Guard against overlapping async poll cycles
 
+// ─── Generic HTTP request helper ─────────────────────────────────────────────
 const requestApi = (endpointPath, method = 'GET', payload = null) => {
   return new Promise((resolve, reject) => {
     try {
       const fullUrl = new URL(endpointPath, config.backendUrl);
       const isHttps = fullUrl.protocol === 'https:';
       const client = isHttps ? https : http;
-
       const bodyData = payload ? JSON.stringify(payload) : null;
 
       const options = {
@@ -30,7 +31,7 @@ const requestApi = (endpointPath, method = 'GET', payload = null) => {
           'Content-Type': 'application/json',
           'x-agent-key': config.agentApiKey,
         },
-        timeout: 4000,
+        timeout: 5000,
       };
 
       if (bodyData) {
@@ -42,11 +43,7 @@ const requestApi = (endpointPath, method = 'GET', payload = null) => {
         res.on('data', (chunk) => (respData += chunk));
         res.on('end', () => {
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            try {
-              resolve(JSON.parse(respData));
-            } catch (e) {
-              resolve({ success: true });
-            }
+            try { resolve(JSON.parse(respData)); } catch (e) { resolve({ success: true }); }
           } else {
             reject(new Error(`HTTP ${res.statusCode}: ${respData}`));
           }
@@ -54,14 +51,9 @@ const requestApi = (endpointPath, method = 'GET', payload = null) => {
       });
 
       req.on('error', (err) => reject(err));
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('Request timeout'));
-      });
+      req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
 
-      if (bodyData) {
-        req.write(bodyData);
-      }
+      if (bodyData) req.write(bodyData);
       req.end();
     } catch (err) {
       reject(err);
@@ -69,9 +61,28 @@ const requestApi = (endpointPath, method = 'GET', payload = null) => {
   });
 };
 
+// ─── Execute a single allowlisted command ─────────────────────────────────────
 const executeCommand = async (command) => {
-  const { _id, commandType, params } = command;
+  const { _id, commandType, params, machineId } = command;
+
+  // Verify this command belongs to our machine (agent-side ownership check)
+  if (machineId !== config.machineId) {
+    logger.warn(`Refusing command ${_id} — machineId mismatch (expected: ${config.machineId}, got: ${machineId})`);
+    return;
+  }
+
   logger.info(`Executing allowlisted command: ${commandType} (ID: ${_id})`);
+
+  // ── Mark command as RUNNING (PENDING → RUNNING) before starting execution ──
+  try {
+    await requestApi(`/api/agent/commands/${_id}/result`, 'PATCH', {
+      status: 'RUNNING',
+      result: null,
+    });
+  } catch (err) {
+    logger.warn(`Could not mark command ${_id} as RUNNING: ${err.message}`);
+    // Continue anyway — better to execute and report than to silently abandon
+  }
 
   let result = null;
   let status = 'COMPLETED';
@@ -84,6 +95,7 @@ const executeCommand = async (command) => {
         result = {
           hostname: config.hostname,
           machineId: config.machineId,
+          platform: config.platform,
           cpuUsage: metrics.cpuUsage,
           ramUsage: metrics.ramUsage,
           diskDrives: metrics.diskDrives,
@@ -100,6 +112,7 @@ const executeCommand = async (command) => {
           agentVersion: '1.0.0',
           machineId: config.machineId,
           hostname: config.hostname,
+          platform: config.platform,
           uptimeSec: process.uptime(),
           nodeVersion: process.version,
           pendingLogQueue: getQueueSize(),
@@ -111,7 +124,11 @@ const executeCommand = async (command) => {
       }
 
       case 'CPU_TEST_START': {
-        const duration = params?.duration || 15;
+        // Validate and cap duration to prevent resource abuse
+        const rawDuration = params?.duration;
+        const duration = (typeof rawDuration === 'number' && rawDuration > 0)
+          ? Math.min(rawDuration, 60) // hard cap: 60s max
+          : 15;
         result = startCpuStress(duration);
         break;
       }
@@ -153,45 +170,57 @@ const executeCommand = async (command) => {
   } catch (error) {
     status = 'FAILED';
     result = { error: error.message };
-    logger.error(`Command execution failed: ${error.message}`);
+    logger.error(`Command execution failed: ${commandType} — ${error.message}`);
   }
 
-  // Report result back to backend
+  // ── Report final result back to backend (RUNNING → COMPLETED/FAILED) ──
   try {
-    await requestApi(`/api/agent/commands/${_id}/result`, 'PATCH', {
-      status,
-      result,
-    });
-    logger.info(`Command ${_id} status updated to ${status}`);
+    await requestApi(`/api/agent/commands/${_id}/result`, 'PATCH', { status, result });
+    logger.info(`Command ${_id} (${commandType}) completed with status: ${status}`);
   } catch (err) {
     logger.warn(`Failed to update command ${_id} result on backend: ${err.message}`);
   }
 };
 
+// ─── Poll for pending commands — with overlap guard ───────────────────────────
 const pollPendingCommands = async () => {
+  if (isPolling) return; // Prevent concurrent poll cycles
+  isPolling = true;
+
   try {
-    const response = await requestApi(`/api/agent/commands/pending?machineId=${config.machineId}`);
+    const response = await requestApi(
+      `/api/agent/commands/pending?machineId=${encodeURIComponent(config.machineId)}`
+    );
+
     if (response && response.success && Array.isArray(response.data)) {
       for (const cmd of response.data) {
+        // Execute commands sequentially to avoid resource contention
         await executeCommand(cmd);
       }
     }
   } catch (err) {
-    // Backend offline or no pending commands
+    // Backend offline or unreachable — suppress, will retry on next cycle
+  } finally {
+    isPolling = false;
   }
 };
 
-const startCommandPoller = () => {
-  pollTimer = setInterval(() => {
-    pollPendingCommands();
+// ─── Use recursive setTimeout to avoid overlapping intervals ─────────────────
+const scheduleNextPoll = () => {
+  pollTimer = setTimeout(async () => {
+    await pollPendingCommands();
+    scheduleNextPoll(); // Schedule next poll only after current one finishes
   }, config.commandPollIntervalMs);
+};
 
+const startCommandPoller = () => {
+  scheduleNextPoll();
   logger.info(`Command poller started (polling every ${config.commandPollIntervalMs / 1000}s)`);
 };
 
 const stopCommandPoller = () => {
   if (pollTimer) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
 };

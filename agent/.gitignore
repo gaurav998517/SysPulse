@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Environment files — NEVER commit these
+.env
+.env.local
+
+# Log files watched by the agent — not part of source
+*.log
+sample-app.log
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -8,7 +8,11 @@ const logSchema = new mongoose.Schema({
   },
   source: {
     type: String,
-    enum: ['application', 'windows'],
+    // 'application' = app log file watcher
+    // 'windows'     = Windows Event Log via PowerShell
+    // 'macos'       = macOS unified logging (log show / log stream)
+    // 'system'      = generic OS system log
+    enum: ['application', 'windows', 'macos', 'system'],
     required: true,
     index: true,
   },
@@ -28,6 +32,8 @@ const logSchema = new mongoose.Schema({
   },
   logFingerprint: {
     type: String,
+    unique: true, // Enforced at DB level to prevent duplicate logs under concurrency
+    sparse: true, // Allow null/undefined for entries without a fingerprint
     index: true,
   },
   metadata: {
@@ -43,5 +49,6 @@ const logSchema = new mongoose.Schema({
 
 logSchema.index({ machineId: 1, timestamp: -1 });
 logSchema.index({ severity: 1, timestamp: -1 });
+logSchema.index({ machineId: 1, source: 1, timestamp: -1 });
 
 module.exports = mongoose.model('Log', logSchema);

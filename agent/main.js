@@ -1,16 +1,21 @@
+const os = require('os');
 const config = require('./config');
 const logger = require('./utils/logger');
 const { getStaticSystemInfo } = require('./utils/systemInfo');
 const { collectSystemMetrics } = require('./collectors/metrics');
 const { collectNewApplicationLogs } = require('./collectors/applicationLogs');
 const { collectWindowsEvents } = require('./collectors/windowsEvents');
+const { collectMacOSLogs } = require('./collectors/macosLogs');
 const { sendMetrics, enqueueLogs, flushLogQueue } = require('./communication/sender');
 const { startHeartbeat, stopHeartbeat } = require('./communication/heartbeat');
 const { startCommandPoller, stopCommandPoller } = require('./communication/commandPoller');
 
+const platform = os.platform(); // 'win32' | 'darwin' | 'linux'
+
 logger.info(`====================================================`);
 logger.info(`  SysPulse Monitoring Agent v1.0.0 Starting...`);
 logger.info(`  Monitored Node: ${config.hostname} (${config.machineId})`);
+logger.info(`  Platform: ${platform}`);
 logger.info(`  Backend Target: ${config.backendUrl}`);
 logger.info(`====================================================`);
 
@@ -18,14 +23,16 @@ let metricsTimer = null;
 let logFlushTimer = null;
 let isCollecting = false;
 
-// Metrics collection loop (every 5 seconds)
+// ─── Metrics collection loop ───────────────────────────────────────────────────
 const runMetricsCycle = async () => {
-  if (isCollecting) return;
+  if (isCollecting) return; // Prevent overlapping async cycles
   isCollecting = true;
 
   try {
     const metrics = await collectSystemMetrics();
-    logger.debug(`Metrics collected: CPU=${metrics.cpuUsage}%, RAM=${metrics.ramUsage}%, Disk=${metrics.diskUsage}%`);
+    logger.debug(
+      `Metrics collected: CPU=${metrics.cpuUsage}% RAM=${metrics.ramUsage}% Disk=${metrics.diskUsage}%`
+    );
     await sendMetrics(metrics);
   } catch (err) {
     logger.error(`Metrics collection cycle error: ${err.message}`);
@@ -34,34 +41,49 @@ const runMetricsCycle = async () => {
   }
 };
 
-// Log collection cycle (application logs & Windows events)
+// ─── Log collection loop — platform-aware ─────────────────────────────────────
 const runLogsCycle = async () => {
   try {
-    // 1. Application logs
+    // 1. Application logs (all platforms)
     const appLogs = collectNewApplicationLogs();
     if (appLogs.length > 0) {
       logger.info(`Collected ${appLogs.length} new application log entries.`);
       enqueueLogs(appLogs);
     }
 
-    // 2. Windows events
-    const winEvents = await collectWindowsEvents();
-    if (winEvents.length > 0) {
-      logger.info(`Collected ${winEvents.length} new Windows event entries.`);
-      enqueueLogs(winEvents);
+    // 2. OS-specific system log collection
+    if (platform === 'win32') {
+      // Windows: query Event Log via PowerShell
+      const winEvents = await collectWindowsEvents();
+      if (winEvents.length > 0) {
+        logger.info(`Collected ${winEvents.length} new Windows event entries.`);
+        enqueueLogs(winEvents);
+      }
+    } else if (platform === 'darwin') {
+      // macOS: query Unified Log via `log show`
+      const macLogs = await collectMacOSLogs();
+      if (macLogs.length > 0) {
+        logger.info(`Collected ${macLogs.length} new macOS system log entries.`);
+        enqueueLogs(macLogs);
+      }
     }
+    // Linux: application logs only (no system log collector implemented yet)
 
-    // Flush batch to backend
+    // 3. Flush all queued logs to backend
     await flushLogQueue();
   } catch (err) {
     logger.error(`Log collection cycle error: ${err.message}`);
   }
 };
 
+// ─── Agent startup with backend availability check ────────────────────────────
 const startAgent = async () => {
   try {
     const sys = await getStaticSystemInfo();
-    logger.info(`System Hardware Detected: ${sys.cpuModel} (${sys.cores} cores), RAM: ${(sys.totalMemory / (1024 ** 3)).toFixed(1)} GB`);
+    logger.info(
+      `System Hardware Detected: ${sys.cpuModel} (${sys.cores} cores), ` +
+      `RAM: ${(sys.totalMemory / 1024 ** 3).toFixed(1)} GB, OS: ${sys.osName}`
+    );
 
     // 1. Start Heartbeat Service (every 15s)
     startHeartbeat();
@@ -77,14 +99,17 @@ const startAgent = async () => {
     await runLogsCycle();
     logFlushTimer = setInterval(runLogsCycle, 5000);
 
-    logger.info(`Agent active and monitoring every ${config.metricsIntervalMs / 1000}s.`);
+    logger.info(`Agent active — monitoring every ${config.metricsIntervalMs / 1000}s.`);
   } catch (err) {
-    logger.error(`Fatal agent startup error: ${err.message}`);
-    process.exit(1);
+    logger.error(`Agent startup error: ${err.message}`);
+    // Don't exit — retry after a brief delay so temporary backend unavailability
+    // doesn't permanently kill the agent
+    logger.info('Retrying agent startup in 10 seconds...');
+    setTimeout(startAgent, 10000);
   }
 };
 
-// Graceful termination handling
+// ─── Graceful termination ─────────────────────────────────────────────────────
 const shutdown = () => {
   logger.info('Shutting down SysPulse monitoring agent...');
   if (metricsTimer) clearInterval(metricsTimer);

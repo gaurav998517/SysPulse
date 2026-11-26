@@ -40,7 +40,7 @@ export const Performance = () => {
             ram: m.ramUsage,
             networkSentRate: (m.networkSentRate || 0) / 1024, // in KB/s
             networkReceivedRate: (m.networkReceivedRate || 0) / 1024, // in KB/s
-            latency: m.networkLatency || 20,
+            latency: m.networkLatency ?? null,
           }));
           setHistory(mapped);
         }
@@ -62,7 +62,7 @@ export const Performance = () => {
           ram: m.ramUsage,
           networkSentRate: (m.networkSentRate || 0) / 1024,
           networkReceivedRate: (m.networkReceivedRate || 0) / 1024,
-          latency: m.networkLatency || 20,
+          latency: m.networkLatency ?? null,
         }))
       : history;
 

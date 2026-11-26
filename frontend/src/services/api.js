@@ -1,10 +1,18 @@
 import axios from 'axios';
 
+const API_URL = import.meta.env.VITE_API_URL;
+if (!API_URL) {
+  console.warn(
+    '[SysPulse] VITE_API_URL is not set in frontend/.env — defaulting to http://localhost:5001/api'
+  );
+}
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:5000/api',
+  baseURL: API_URL || 'http://localhost:5001/api',
   timeout: 10000,
 });
 
+// Attach JWT from localStorage to every request
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('syspulse_token');
   if (token) {
@@ -13,6 +21,7 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+// Handle 401 responses globally — redirect to login
 api.interceptors.response.use(
   (response) => response,
   (error) => {
