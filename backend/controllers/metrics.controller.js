@@ -24,8 +24,9 @@ const postMetric = async (req, res) => {
       data: saved,
     });
   } catch (error) {
-    console.error('Save metric error:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    const status = error.statusCode || 500;
+    if (status >= 500) console.error('Save metric error:', error);
+    return res.status(status).json({ success: false, message: error.message });
   }
 };
 

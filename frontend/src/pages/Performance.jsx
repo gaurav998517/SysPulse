@@ -23,7 +23,7 @@ import { useSocket } from '../context/SocketContext';
 import api from '../services/api';
 
 export const Performance = () => {
-  const { latestMetric, metricHistory } = useSocket();
+  const { machines, activeMachineId, setActiveMachineId, latestMetric, metricHistory } = useSocket();
   const [duration, setDuration] = useState('1h');
   const [history, setHistory] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -32,9 +32,10 @@ export const Performance = () => {
     const fetchHistory = async () => {
       setIsLoading(true);
       try {
-        const res = await api.get(`/metrics/history?duration=${duration}&limit=120`);
-        if (res.data?.success && res.data.data.length > 0) {
-          const mapped = res.data.data.map((m) => ({
+        const machineParam = activeMachineId ? `&machineId=${encodeURIComponent(activeMachineId)}` : '';
+        const res = await api.get(`/metrics/history?duration=${duration}&limit=120${machineParam}`);
+        if (res.data?.success) {
+          const mapped = (res.data.data || []).map((m) => ({
             time: new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             cpu: m.cpuUsage,
             ram: m.ramUsage,
@@ -52,7 +53,7 @@ export const Performance = () => {
     };
 
     fetchHistory();
-  }, [duration]);
+  }, [duration, activeMachineId]);
 
   const displayData =
     metricHistory.length > 0 && duration === '10m'
@@ -83,7 +84,22 @@ export const Performance = () => {
           <p className="text-xs text-sysMuted">Hardware telemetry and I/O throughput breakdown</p>
         </div>
 
-        <div className="inline-flex rounded-lg bg-sysSecondary/80 p-1 border border-sysBorder">
+        <div className="flex flex-wrap items-center gap-3">
+          {machines.length > 0 && (
+            <select
+              value={activeMachineId}
+              onChange={(e) => setActiveMachineId(e.target.value)}
+              aria-label="Select machine for performance analytics"
+              className="bg-sysSecondary border border-sysBorder text-sysText text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-sysAccent"
+            >
+              {machines.map((m) => (
+                <option key={m.machineId} value={m.machineId}>
+                  {m.hostname} ({m.operatingSystem || 'Unknown'}) — {m.status}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="inline-flex rounded-lg bg-sysSecondary/80 p-1 border border-sysBorder">
           {[
             { label: '10 Min (Live)', val: '10m' },
             { label: '1 Hour', val: '1h' },
@@ -102,6 +118,7 @@ export const Performance = () => {
               {item.label}
             </button>
           ))}
+          </div>
         </div>
       </div>
 

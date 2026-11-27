@@ -19,7 +19,6 @@ import { Modal } from '../components/common/Modal';
 
 export const Settings = () => {
   const { isAdmin } = useAuth();
-  const { lastCommandUpdate, isConnected } = useSocket();
 
   // ── Thresholds state ─────────────────────────────────────────────────────────
   const [thresholds, setThresholds] = useState({
@@ -31,10 +30,19 @@ export const Settings = () => {
   const [saveSuccess, setSaveSuccess] = useState('');
   const [saveError, setSaveError] = useState('');
 
-  // ── Registered machines (fetched from backend) ───────────────────────────────
+  // ── Registered machines (synced via SocketContext + backend) ─────────────────
+  const { machines: socketMachines, refreshMachines: refreshSocketMachines, lastCommandUpdate, isConnected } = useSocket();
   const [machines, setMachines] = useState([]);
   const [selectedMachineId, setSelectedMachineId] = useState('');
+  const [machineSearch, setMachineSearch] = useState('');
   const [isMachinesLoading, setIsMachinesLoading] = useState(false);
+
+  // ── Device Enrollment Modal State ────────────────────────────────────────────
+  const [showEnrollModal, setShowEnrollModal] = useState(false);
+  const [enrollForm, setEnrollForm] = useState({ machineId: '', hostname: '', operatingSystem: 'macOS' });
+  const [enrollLoading, setEnrollLoading] = useState(false);
+  const [enrollError, setEnrollError] = useState('');
+  const [enrolledCreds, setEnrolledCreds] = useState(null);
 
   // ── Diagnostic Commands ──────────────────────────────────────────────────────
   const [commandsList, setCommandsList] = useState([]);
@@ -104,6 +112,26 @@ export const Settings = () => {
     const interval = setInterval(refreshMachines, 30000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleEnrollSubmit = async (e) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    setEnrollLoading(true);
+    setEnrollError('');
+    try {
+      const res = await api.post('/machines/enroll', enrollForm);
+      if (res.data?.success) {
+        setEnrolledCreds(res.data.data);
+        await refreshSocketMachines();
+        const mRes = await api.get('/machines?limit=100');
+        if (mRes.data?.success) setMachines(mRes.data.data || []);
+      }
+    } catch (err) {
+      setEnrollError(err.response?.data?.message || 'Failed to enroll device');
+    } finally {
+      setEnrollLoading(false);
+    }
+  };
 
   const handleDecommissionMachine = async (machineId) => {
     if (!isAdmin || !machineId) return;
@@ -187,61 +215,143 @@ export const Settings = () => {
         </div>
       )}
 
-      {/* Machine Selector */}
-      <div className="bg-sysCard border border-sysBorder rounded-2xl p-5 shadow-sm">
-        <div className="flex items-center gap-3 mb-4">
-          <div className="p-2.5 rounded-xl bg-sysAccent/10 text-sysAccent border border-sysAccent/20">
-            <Server className="w-5 h-5" />
+      {/* Machine Selector & Registered Devices Directory */}
+      <div className="bg-sysCard border border-sysBorder rounded-2xl p-5 shadow-sm space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-sysAccent/10 text-sysAccent border border-sysAccent/20">
+              <Server className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-sysText">
+                Registered Devices ({machines.length})
+              </h2>
+              <p className="text-xs text-sysMuted">
+                All enrolled &amp; registered Windows, macOS, and Linux agents (online &amp; offline)
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="text-base font-bold text-sysText">Target Machine</h2>
-            <p className="text-xs text-sysMuted">Select the registered agent node for diagnostic commands</p>
+
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              placeholder="Search devices..."
+              value={machineSearch}
+              onChange={(e) => setMachineSearch(e.target.value)}
+              className="px-3 py-1.5 bg-sysSecondary/60 border border-sysBorder rounded-lg text-xs text-sysText placeholder:text-sysMuted focus:outline-none focus:border-sysAccent"
+            />
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEnrolledCreds(null);
+                  setEnrollError('');
+                  setEnrollForm({ machineId: '', hostname: '', operatingSystem: 'macOS' });
+                  setShowEnrollModal(true);
+                }}
+                className="px-3 py-1.5 bg-sysAccent hover:bg-sky-400 text-sysDark font-semibold text-xs rounded-lg transition-colors whitespace-nowrap"
+              >
+                + Register Device
+              </button>
+            )}
           </div>
         </div>
 
         {machines.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-sysMuted p-3 bg-sysSecondary/30 rounded-xl border border-sysBorder">
             <WifiOff className="w-4 h-4" />
-            <span>No agents registered yet. Start the monitoring agent to register a machine.</span>
+            <span>No agents registered yet. Click &quot;+ Register Device&quot; or start a monitoring agent.</span>
           </div>
         ) : (
-          <div className="flex flex-wrap gap-3 items-center">
-            <select
-              className="bg-sysSecondary border border-sysBorder text-sysText text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-sysAccent"
-              value={selectedMachineId}
-              onChange={(e) => setSelectedMachineId(e.target.value)}
-              disabled={!isAdmin}
-            >
-              {machines.map((m) => (
-                <option key={m.machineId} value={m.machineId}>
-                  {m.hostname} ({m.machineId}) — {m.status}
-                </option>
-              ))}
-            </select>
+          <>
+            <div className="flex flex-wrap gap-3 items-center">
+              <span className="text-xs font-semibold text-sysMuted">Command Target:</span>
+              <select
+                className="bg-sysSecondary border border-sysBorder text-sysText text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-sysAccent"
+                value={selectedMachineId}
+                onChange={(e) => setSelectedMachineId(e.target.value)}
+                disabled={!isAdmin}
+              >
+                {machines.map((m) => (
+                  <option key={m.machineId} value={m.machineId}>
+                    {m.hostname} ({m.machineId}) — {m.operatingSystem || 'Unknown'} — {m.status}
+                  </option>
+                ))}
+              </select>
 
-            {selectedMachine && (
-              <div className="flex flex-wrap items-center gap-3 text-xs text-sysMuted">
-                <Badge variant={selectedMachine.status}>{selectedMachine.status}</Badge>
-                <span>
-                  Host: <strong className="text-sysText">{selectedMachine.hostname}</strong> •
-                  ID: <code className="text-sysAccent">{selectedMachine.machineId}</code> •
-                  OS: <strong className="text-sysText">{selectedMachine.operatingSystem || 'Unknown'}</strong> •
-                  Last seen: {selectedMachine.lastHeartbeat
-                    ? new Date(selectedMachine.lastHeartbeat).toLocaleString()
-                    : 'Never'}
-                </span>
-                {isAdmin && selectedMachine.status === 'OFFLINE' && (
-                  <button
-                    type="button"
-                    onClick={() => handleDecommissionMachine(selectedMachine.machineId)}
-                    className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px] font-medium transition-colors"
-                  >
-                    Remove Offline Node
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+              {selectedMachine && (
+                <div className="flex flex-wrap items-center gap-3 text-xs text-sysMuted">
+                  <Badge variant={selectedMachine.status}>{selectedMachine.status}</Badge>
+                  <span>
+                    Host: <strong className="text-sysText">{selectedMachine.hostname}</strong> •
+                    ID: <code className="text-sysAccent">{selectedMachine.machineId}</code> •
+                    OS: <strong className="text-sysText">{selectedMachine.operatingSystem || 'Unknown'}</strong> •
+                    Last seen: {selectedMachine.lastHeartbeat
+                      ? new Date(selectedMachine.lastHeartbeat).toLocaleString()
+                      : 'Never'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* All Registered Machines Table (ONLINE + OFFLINE) */}
+            <div className="overflow-x-auto border border-sysBorder rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="bg-sysSecondary/50 text-sysMuted font-semibold border-b border-sysBorder">
+                    <th className="py-2.5 px-3">Hostname</th>
+                    <th className="py-2.5 px-3">Machine ID</th>
+                    <th className="py-2.5 px-3">OS / Version</th>
+                    <th className="py-2.5 px-3">Agent</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3">Last Seen</th>
+                    {isAdmin && <th className="py-2.5 px-3 text-right">Actions</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-sysBorder/50">
+                  {machines
+                    .filter((m) => {
+                      if (!machineSearch.trim()) return true;
+                      const q = machineSearch.trim().toLowerCase();
+                      return (
+                        (m.hostname || '').toLowerCase().includes(q) ||
+                        (m.machineId || '').toLowerCase().includes(q) ||
+                        (m.operatingSystem || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((m) => (
+                      <tr key={m.machineId} className="hover:bg-sysSecondary/30">
+                        <td className="py-2.5 px-3 font-semibold text-sysText">{m.hostname}</td>
+                        <td className="py-2.5 px-3 font-mono text-sysAccent">{m.machineId}</td>
+                        <td className="py-2.5 px-3 text-sysMuted">
+                          {m.operatingSystem || 'Unknown'} {m.osVersion ? `(${m.osVersion})` : ''}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-sysMuted">v{m.agentVersion || '1.0.0'}</td>
+                        <td className="py-2.5 px-3">
+                          <Badge variant={m.status} size="xs">{m.status}</Badge>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-sysMuted whitespace-nowrap">
+                          {m.lastHeartbeat ? new Date(m.lastHeartbeat).toLocaleString() : 'Never'}
+                        </td>
+                        {isAdmin && (
+                          <td className="py-2.5 px-3 text-right">
+                            {m.status === 'OFFLINE' && (
+                              <button
+                                type="button"
+                                onClick={() => handleDecommissionMachine(m.machineId)}
+                                className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[11px]"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
@@ -503,6 +613,97 @@ export const Settings = () => {
           </div>
         </div>
       </div>
+
+      {/* Enroll New Device Modal */}
+      <Modal
+        isOpen={showEnrollModal}
+        onClose={() => setShowEnrollModal(false)}
+        title="Register New Monitoring Device"
+      >
+        {!enrolledCreds ? (
+          <form onSubmit={handleEnrollSubmit} className="space-y-4 text-xs">
+            <div>
+              <label className="block text-sysMuted mb-1">Machine ID (leave blank to auto-generate)</label>
+              <input
+                type="text"
+                placeholder="e.g. win-lab-node-03"
+                value={enrollForm.machineId}
+                onChange={(e) => setEnrollForm({ ...enrollForm, machineId: e.target.value })}
+                className="w-full px-3 py-2 bg-sysSecondary border border-sysBorder rounded-lg text-sysText"
+              />
+            </div>
+            <div>
+              <label className="block text-sysMuted mb-1">Hostname</label>
+              <input
+                type="text"
+                placeholder="e.g. LAB-DESKTOP-03"
+                value={enrollForm.hostname}
+                onChange={(e) => setEnrollForm({ ...enrollForm, hostname: e.target.value })}
+                className="w-full px-3 py-2 bg-sysSecondary border border-sysBorder rounded-lg text-sysText"
+              />
+            </div>
+            <div>
+              <label className="block text-sysMuted mb-1">Operating System</label>
+              <select
+                value={enrollForm.operatingSystem}
+                onChange={(e) => setEnrollForm({ ...enrollForm, operatingSystem: e.target.value })}
+                className="w-full px-3 py-2 bg-sysSecondary border border-sysBorder rounded-lg text-sysText"
+              >
+                <option value="macOS">macOS</option>
+                <option value="Windows">Windows</option>
+                <option value="Linux">Linux</option>
+              </select>
+            </div>
+            {enrollError && <p className="text-rose-400">{enrollError}</p>}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowEnrollModal(false)}
+                className="px-3 py-2 bg-sysSecondary text-sysMuted rounded-lg border border-sysBorder"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={enrollLoading}
+                className="px-4 py-2 bg-sysAccent text-sysDark font-semibold rounded-lg disabled:opacity-50"
+              >
+                {enrollLoading ? 'Generating...' : 'Generate Device Credentials'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="space-y-4 text-xs">
+            <div className="p-3 bg-sysHealthy/10 border border-sysHealthy/30 rounded-xl text-sysHealthy">
+              Device enrolled! Copy this machine-bound key now — it will not be shown again.
+            </div>
+            <div>
+              <span className="text-sysMuted block mb-1 font-semibold">agent/.env Configuration</span>
+              <pre className="p-3 bg-sysDark rounded-xl border border-sysBorder font-mono text-[11px] text-sysAccent overflow-x-auto">
+{`BACKEND_URL=http://<SERVER_IP>:5001
+AGENT_API_KEY=${enrolledCreds.agentApiKey}
+MACHINE_ID=${enrolledCreds.machine.machineId}
+METRICS_INTERVAL_MS=5000
+HEARTBEAT_INTERVAL_MS=15000
+COMMAND_POLL_INTERVAL_MS=3000`}
+              </pre>
+            </div>
+            <div className="text-sysMuted space-y-1">
+              <p><strong>Windows / macOS Startup:</strong></p>
+              <p className="font-mono text-[11px] text-sysText">cd SysPulse/agent &amp;&amp; npm install &amp;&amp; npm start</p>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowEnrollModal(false)}
+                className="px-4 py-2 bg-sysAccent text-sysDark font-semibold rounded-lg"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Result Modal */}
       <Modal

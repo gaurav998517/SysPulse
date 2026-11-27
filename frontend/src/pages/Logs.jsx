@@ -166,9 +166,16 @@ export const Logs = () => {
     });
   }, [liveLogs, selectedLogMachine, severityFilter, sourceFilter, search]);
 
-  // Determine explicit stream status
+  // Determine explicit stream status (never report LIVE just because browser socket is connected)
   const selectedMachineObj = machines.find((m) => m.machineId === selectedLogMachine);
   const anyMachineOnline = machines.some((m) => m.status === 'ONLINE');
+  const activeAgentDiag = selectedMachineObj?.agentDiagnostics ||
+    machines.find((m) => m.status === 'ONLINE')?.agentDiagnostics || null;
+  const hasCollectorError = Boolean(activeAgentDiag?.collectorError);
+  const genuineLiveLogs = useMemo(
+    () => filteredLiveLogs.filter((l) => !l.metadata?.isDiagnosticTest && l.eventId !== 'DIAG_TEST'),
+    [filteredLiveLogs]
+  );
 
   const streamState = useMemo(() => {
     if (!isConnected) return { label: 'DISCONNECTED', color: 'bg-rose-500/15 text-rose-400 border-rose-500/30' };
@@ -179,34 +186,42 @@ export const Logs = () => {
     if (selectedLogMachine === 'all' && machines.length > 0 && !anyMachineOnline) {
       return { label: 'AGENT OFFLINE', color: 'bg-rose-500/15 text-rose-400 border-rose-500/30' };
     }
-    if (liveLogs.length === 0) {
-      return { label: 'NO LOGS RECEIVED', color: 'bg-sky-500/15 text-sky-400 border-sky-500/30' };
+    if (hasCollectorError) {
+      return { label: 'COLLECTOR_ERROR', color: 'bg-rose-500/15 text-rose-400 border-rose-500/30' };
+    }
+    if (genuineLiveLogs.length === 0) {
+      return { label: 'IDLE', color: 'bg-sky-500/15 text-sky-400 border-sky-500/30' };
     }
     return { label: 'LIVE', color: 'bg-sysHealthy/15 text-sysHealthy border-sysHealthy/30' };
-  }, [isConnected, isLogsPaused, pausedBufferCount, selectedLogMachine, selectedMachineObj, machines.length, anyMachineOnline, liveLogs.length]);
+  }, [isConnected, isLogsPaused, pausedBufferCount, selectedLogMachine, selectedMachineObj, machines.length, anyMachineOnline, hasCollectorError, genuineLiveLogs.length]);
 
   const currentList = viewMode === 'live' ? filteredLiveLogs : historicalLogs;
-  const errorCount = currentList.filter((l) => l.severity === 'ERROR').length;
-  const warnCount = currentList.filter((l) => l.severity === 'WARNING').length;
-  const critCount = currentList.filter((l) => l.severity === 'CRITICAL').length;
+  // Separate synthetic diagnostic events from genuine OS/application logs in counters
+  const genuineList = currentList.filter((l) => !l.metadata?.isDiagnosticTest && l.eventId !== 'DIAG_TEST');
+  const diagCount = currentList.length - genuineList.length;
+  const errorCount = genuineList.filter((l) => l.severity === 'ERROR').length;
+  const warnCount = genuineList.filter((l) => l.severity === 'WARNING').length;
+  const critCount = genuineList.filter((l) => l.severity === 'CRITICAL').length;
+  const infoCount = genuineList.filter((l) => l.severity === 'INFO').length;
+  const debugCount = genuineList.filter((l) => l.severity === 'DEBUG').length;
 
   return (
     <div className="space-y-6">
       {/* Top Metric Summary Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="bg-sysCard border border-sysBorder rounded-xl p-4">
           <span className="text-[11px] font-semibold text-sysMuted uppercase tracking-wider block mb-1">
-            Total In View
+            Genuine Logs {diagCount > 0 ? `(+${diagCount} diag)` : ''}
           </span>
           <span className="text-2xl font-bold text-sysText">
-            {viewMode === 'live' ? filteredLiveLogs.length : pagination.total}
+            {viewMode === 'live' ? genuineList.length : pagination.total}
           </span>
         </div>
         <div className="bg-sysCard border border-sysBorder rounded-xl p-4">
-          <span className="text-[11px] font-semibold text-sysCritical uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-semibold text-red-400 uppercase tracking-wider block mb-1">
             Critical
           </span>
-          <span className="text-2xl font-bold text-sysCritical">{critCount}</span>
+          <span className="text-2xl font-bold text-red-400">{critCount}</span>
         </div>
         <div className="bg-sysCard border border-sysBorder rounded-xl p-4">
           <span className="text-[11px] font-semibold text-rose-400 uppercase tracking-wider block mb-1">
@@ -219,6 +234,18 @@ export const Logs = () => {
             Warnings
           </span>
           <span className="text-2xl font-bold text-sysWarning">{warnCount}</span>
+        </div>
+        <div className="bg-sysCard border border-sysBorder rounded-xl p-4">
+          <span className="text-[11px] font-semibold text-sky-400 uppercase tracking-wider block mb-1">
+            Info
+          </span>
+          <span className="text-2xl font-bold text-sky-400">{infoCount}</span>
+        </div>
+        <div className="bg-sysCard border border-sysBorder rounded-xl p-4">
+          <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
+            Debug
+          </span>
+          <span className="text-2xl font-bold text-slate-400">{debugCount}</span>
         </div>
       </div>
 
@@ -331,15 +358,45 @@ export const Logs = () => {
         {/* Collapsible Pipeline Diagnostic Status */}
         {showDiagnostics && pipelineStatus && (
           <div className="p-4 bg-sysSecondary/40 border border-sysBorder rounded-xl space-y-3 text-xs">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 font-mono">
               <div>
-                <span className="text-[10px] uppercase text-sysMuted block">Backend DB</span>
+                <span className="text-[10px] uppercase text-sysMuted block">Frontend Socket</span>
+                <span className={isConnected ? 'text-sysHealthy font-semibold' : 'text-rose-400 font-semibold'}>
+                  {isConnected ? 'Connected' : 'Disconnected'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] uppercase text-sysMuted block">Backend / DB</span>
                 <span className="text-sysText font-semibold">{pipelineStatus.database?.state || 'unknown'}</span>
               </div>
               <div>
-                <span className="text-[10px] uppercase text-sysMuted block">Socket.IO</span>
-                <span className="text-sysText font-semibold">
-                  {isConnected ? 'Connected' : 'Disconnected'} ({pipelineStatus.socket?.connectedClients ?? 0} clients)
+                <span className="text-[10px] uppercase text-sysMuted block">Agent Online</span>
+                <span className={anyMachineOnline ? 'text-sysHealthy font-semibold' : 'text-rose-400 font-semibold'}>
+                  {anyMachineOnline ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] uppercase text-sysMuted block">Collector Running</span>
+                <span className={activeAgentDiag?.collectorRunning ? 'text-sysHealthy font-semibold' : 'text-amber-400 font-semibold'}>
+                  {activeAgentDiag?.collectorRunning ? 'Running' : 'Idle / Unknown'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] uppercase text-sysMuted block">Queue / Failed</span>
+                <span className="text-sysText">
+                  {activeAgentDiag?.queueSize ?? 0} queued / {activeAgentDiag?.failedUploads ?? 0} failed
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] uppercase text-sysMuted block">Last Collection</span>
+                <span className="text-sysText">
+                  {activeAgentDiag?.lastCollectionTime ? new Date(activeAgentDiag.lastCollectionTime).toLocaleTimeString() : 'None'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] uppercase text-sysMuted block">Last Upload</span>
+                <span className="text-sysText">
+                  {activeAgentDiag?.lastSuccessfulUpload ? new Date(activeAgentDiag.lastSuccessfulUpload).toLocaleTimeString() : 'None'}
                 </span>
               </div>
               <div>
@@ -352,6 +409,12 @@ export const Logs = () => {
                 <span className="text-[10px] uppercase text-sysMuted block">Frontend Last Log</span>
                 <span className="text-sysText">
                   {lastLogReceivedAt ? new Date(lastLogReceivedAt).toLocaleTimeString() : 'None'}
+                </span>
+              </div>
+              <div className="sm:col-span-3">
+                <span className="text-[10px] uppercase text-sysMuted block">Collector / Upload Errors</span>
+                <span className={(activeAgentDiag?.collectorError || activeAgentDiag?.lastUploadError) ? 'text-rose-400' : 'text-sysMuted'}>
+                  {activeAgentDiag?.collectorError || activeAgentDiag?.lastUploadError || 'None'}
                 </span>
               </div>
             </div>
@@ -410,6 +473,7 @@ export const Logs = () => {
               <option value="ERROR">ERROR</option>
               <option value="WARNING">WARNING</option>
               <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
             </select>
           </div>
 
@@ -527,6 +591,11 @@ export const Logs = () => {
                       {log.eventId || '—'}
                     </td>
                     <td className="py-2.5 px-4 text-sysText max-w-xl truncate" title={log.message}>
+                      {(log.metadata?.isDiagnosticTest || log.eventId === 'DIAG_TEST') && (
+                        <span className="mr-2 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[10px] font-sans font-semibold">
+                          DIAGNOSTIC
+                        </span>
+                      )}
                       {log.message}
                     </td>
                   </tr>

@@ -5,9 +5,9 @@ const { getStaticSystemInfo } = require('./utils/systemInfo');
 const { collectSystemMetrics } = require('./collectors/metrics');
 const { collectNewApplicationLogs } = require('./collectors/applicationLogs');
 const { collectWindowsEvents } = require('./collectors/windowsEvents');
-const { collectMacOSLogs } = require('./collectors/macosLogs');
+const { collectMacOSLogs, startMacOSLogStream, stopMacOSLogStream } = require('./collectors/macosLogs');
 const { sendMetrics, enqueueLogs, flushLogQueue } = require('./communication/sender');
-const { startHeartbeat, stopHeartbeat } = require('./communication/heartbeat');
+const { sendHeartbeat, startHeartbeat, stopHeartbeat } = require('./communication/heartbeat');
 const { startCommandPoller, stopCommandPoller } = require('./communication/commandPoller');
 
 const platform = os.platform(); // 'win32' | 'darwin' | 'linux'
@@ -85,10 +85,16 @@ const startAgent = async () => {
       `RAM: ${(sys.totalMemory / 1024 ** 3).toFixed(1)} GB, OS: ${sys.osName}`
     );
 
-    // 1. Start Heartbeat Service (every 15s)
+    // 1. Register & send initial heartbeat BEFORE first metric so backend has full machine identity
+    await sendHeartbeat();
     startHeartbeat();
 
-    // 2. Start Command Poller (every 3s)
+    // 2. Start macOS continuous log stream if on macOS
+    if (platform === 'darwin') {
+      startMacOSLogStream();
+    }
+
+    // 3. Start Command Poller (every 3s)
     startCommandPoller();
 
     // 3. Initial metrics collection
@@ -114,6 +120,7 @@ const shutdown = () => {
   logger.info('Shutting down SysPulse monitoring agent...');
   if (metricsTimer) clearInterval(metricsTimer);
   if (logFlushTimer) clearInterval(logFlushTimer);
+  stopMacOSLogStream();
   stopHeartbeat();
   stopCommandPoller();
   process.exit(0);

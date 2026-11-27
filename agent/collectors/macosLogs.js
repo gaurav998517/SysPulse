@@ -1,134 +1,189 @@
 /**
- * macOS Log Collector
+ * macOS Log Collector — Genuine Continuous Streaming
  *
- * Collects recent system log entries using the macOS Unified Logging (`log show`).
- * Uses valid NSPredicate syntax (`messageType == error OR messageType == fault`)
- * and generous maxBuffer so `log show` does not fail silently.
+ * Uses `log stream --style ndjson --level info` (macOS Unified Logging) to stream
+ * real-time OS events continuously without repeatedly querying historical records.
+ * Buffers parsed events into a bounded queue drained by collectMacOSLogs().
  */
 
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
 const os = require('os');
 const config = require('../config');
 const logger = require('../utils/logger');
 
+const MAX_STREAM_BUFFER = 200;
+const streamBuffer = [];
 const seenLogKeys = new Set();
 
-let macosCollectorStatus = {
+let logStreamProc = null;
+let lineRemainder = '';
+let restartTimer = null;
+let isShuttingDown = false;
+
+const macosCollectorStatus = {
+  running: false,
+  mode: 'stream',
   lastCollectionTime: null,
   lastEventCount: 0,
   lastError: null,
 };
 
-const mapMacOSLevel = (level) => {
-  if (!level) return 'INFO';
-  const l = String(level).toLowerCase();
-  if (l === 'fault' || l === 'critical') return 'CRITICAL';
+/**
+ * Map macOS Unified Logging messageType (and explicit source warning indicators)
+ * to SysPulse severity without blindly converting default events to WARNING or ERROR.
+ */
+const mapMacOSLevel = (level, message = '') => {
+  const l = (level || 'default').toString().trim().toLowerCase();
+
+  if (l === 'fault') return 'CRITICAL';
   if (l === 'error') return 'ERROR';
-  if (l.includes('warn') || l === 'notice') return 'WARNING';
+  if (l === 'debug') return 'DEBUG';
+  if (l === 'warning' || l === 'warn' || l === 'notice') return 'WARNING';
+
+  if ((l === 'default' || l === 'info') && /\b(warning|warn)\b/i.test(message)) {
+    return 'WARNING';
+  }
+
   return 'INFO';
 };
 
-const queryMacOSLog = (predicateFilter = 'messageType == error OR messageType == fault', maxEvents = 15) => {
-  return new Promise((resolve) => {
-    if (os.platform() !== 'darwin') {
-      return resolve([]);
-    }
+const parseNdjsonLine = (line) => {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
 
-    const args = [
-      'show',
-      '--last', '1m',
-      '--style', 'json',
-      '--info',
-    ];
+  try {
+    const item = JSON.parse(trimmed);
+    const timestamp = item.timestamp || '';
+    const subsystem = item.subsystem || item.senderImagePath || '';
+    const message = item.eventMessage || item.subsystemMessage || '';
+    if (!message) return null;
 
-    if (predicateFilter) {
-      args.push('--predicate', predicateFilter);
-    }
+    const key = `${timestamp}|${subsystem}|${message.substring(0, 60)}`;
+    if (seenLogKeys.has(key)) return null;
+    seenLogKeys.add(key);
+    if (seenLogKeys.size > 3000) seenLogKeys.clear();
 
-    execFile('log', args, { timeout: 8000, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        macosCollectorStatus.lastError = (stderr || error.message || '').trim().slice(0, 200);
-        if (error.code === 'ENOENT') {
-          logger.debug('macOS `log` command not found — skipping system log collection.');
-        } else {
-          logger.debug(`macOS log query returned non-zero: ${macosCollectorStatus.lastError}`);
+    const rawType = item.messageType || item.type || 'default';
+    const severity = mapMacOSLevel(rawType, message);
+    const provider = item.subsystem || item.senderImagePath || 'macOS';
+    const truncatedMsg = message.length > 300 ? message.substring(0, 297) + '...' : message;
+
+    return {
+      machineId: config.machineId,
+      source: 'macos',
+      severity,
+      originalSeverity: String(rawType),
+      message: `[${provider}] ${truncatedMsg}`,
+      eventId: item.processID != null ? String(item.processID) : null,
+      metadata: {
+        subsystem: item.subsystem || null,
+        category: item.category || null,
+        processID: item.processID || null,
+        messageType: rawType,
+      },
+      timestamp: timestamp ? new Date(timestamp).toISOString() : new Date().toISOString(),
+    };
+  } catch (err) {
+    return null;
+  }
+};
+
+const startMacOSLogStream = () => {
+  if (os.platform() !== 'darwin' || logStreamProc || isShuttingDown) return;
+
+  try {
+    // Stream real-time Unified Log events as NDJSON
+    logStreamProc = spawn('log', ['stream', '--style', 'ndjson', '--level', 'info'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    macosCollectorStatus.running = true;
+    macosCollectorStatus.lastError = null;
+    logger.info('macOS Unified Logging stream started (log stream --style ndjson).');
+
+    logStreamProc.stdout.on('data', (chunk) => {
+      const text = lineRemainder + chunk.toString('utf-8');
+      const lines = text.split(/\r?\n/);
+      lineRemainder = lines.pop() || '';
+
+      for (const line of lines) {
+        const entry = parseNdjsonLine(line);
+        if (entry) {
+          if (streamBuffer.length >= MAX_STREAM_BUFFER) {
+            streamBuffer.shift();
+          }
+          streamBuffer.push(entry);
         }
-        return resolve([]);
-      }
-
-      try {
-        macosCollectorStatus.lastError = null;
-        const raw = stdout.trim();
-        if (!raw || raw === '[]') return resolve([]);
-
-        const parsed = JSON.parse(raw);
-        const items = Array.isArray(parsed) ? parsed : [];
-        resolve(items.slice(-maxEvents));
-      } catch (parseErr) {
-        macosCollectorStatus.lastError = `JSON parse error: ${parseErr.message}`;
-        resolve([]);
       }
     });
-  });
+
+    logStreamProc.stderr.on('data', (data) => {
+      const errText = data.toString('utf-8').trim();
+      if (errText) {
+        macosCollectorStatus.lastError = errText.slice(0, 200);
+      }
+    });
+
+    logStreamProc.on('error', (err) => {
+      macosCollectorStatus.running = false;
+      macosCollectorStatus.lastError = err.message;
+      logStreamProc = null;
+      logger.warn(`macOS log stream error: ${err.message}`);
+    });
+
+    logStreamProc.on('close', (code) => {
+      macosCollectorStatus.running = false;
+      logStreamProc = null;
+      if (!isShuttingDown) {
+        if (code !== 0 && !macosCollectorStatus.lastError) {
+          macosCollectorStatus.lastError = `log stream exited with code ${code}`;
+        }
+        // Auto-recover stream after 10s
+        if (!restartTimer) {
+          restartTimer = setTimeout(() => {
+            restartTimer = null;
+            startMacOSLogStream();
+          }, 10000);
+        }
+      }
+    });
+  } catch (err) {
+    macosCollectorStatus.running = false;
+    macosCollectorStatus.lastError = err.message;
+  }
+};
+
+const stopMacOSLogStream = () => {
+  isShuttingDown = true;
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+  if (logStreamProc) {
+    logStreamProc.kill('SIGTERM');
+    logStreamProc = null;
+  }
+  macosCollectorStatus.running = false;
 };
 
 const collectMacOSLogs = async () => {
-  const events = [];
-  if (os.platform() !== 'darwin') return events;
+  if (os.platform() !== 'darwin') return [];
 
-  macosCollectorStatus.lastCollectionTime = new Date().toISOString();
-
-  try {
-    const rawItems = await queryMacOSLog('messageType == error OR messageType == fault', 15);
-
-    for (const item of rawItems) {
-      if (!item) continue;
-
-      const timestamp = item.timestamp || '';
-      const subsystem = item.subsystem || item.senderImagePath || '';
-      const message = item.eventMessage || item.subsystemMessage || '';
-      const key = `${timestamp}|${subsystem}|${message.substring(0, 60)}`;
-
-      if (seenLogKeys.has(key)) continue;
-      seenLogKeys.add(key);
-
-      if (seenLogKeys.size > 2000) {
-        seenLogKeys.clear();
-      }
-
-      const severity = mapMacOSLevel(item.messageType || item.type);
-      const provider = item.subsystem || item.senderImagePath || 'macOS';
-      const truncatedMsg = message.length > 300
-        ? message.substring(0, 297) + '...'
-        : message;
-
-      events.push({
-        machineId: config.machineId,
-        source: 'macos',
-        severity,
-        message: `[${provider}] ${truncatedMsg || 'System event recorded'}`,
-        eventId: null,
-        metadata: {
-          subsystem: item.subsystem || null,
-          category: item.category || null,
-          processID: item.processID || null,
-          messageType: item.messageType || null,
-        },
-        timestamp: timestamp ? new Date(timestamp).toISOString() : new Date().toISOString(),
-      });
-    }
-
-    macosCollectorStatus.lastEventCount = events.length;
-  } catch (err) {
-    macosCollectorStatus.lastError = err.message;
-    logger.debug(`macOS log collection error (non-critical): ${err.message}`);
+  if (!logStreamProc && !restartTimer && !isShuttingDown) {
+    startMacOSLogStream();
   }
 
-  return events;
+  macosCollectorStatus.lastCollectionTime = new Date().toISOString();
+  const drained = streamBuffer.splice(0, 50);
+  macosCollectorStatus.lastEventCount = drained.length;
+  return drained;
 };
 
 module.exports = {
   collectMacOSLogs,
+  startMacOSLogStream,
+  stopMacOSLogStream,
   mapMacOSLevel,
+  parseNdjsonLine,
   getMacOSCollectorStatus: () => ({ ...macosCollectorStatus }),
 };

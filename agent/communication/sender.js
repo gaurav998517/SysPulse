@@ -22,6 +22,7 @@ const diagnostics = {
   acceptedCount: 0,
   rejectedCount: 0,
   droppedCount: 0,
+  failedUploads: 0,
   lastSuccessfulDelivery: null,
   lastDeliveryError: null,
 };
@@ -44,6 +45,7 @@ const postJson = (endpointPath, payload) => {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(bodyData),
           'x-agent-key': config.agentApiKey,
+          'x-machine-id': config.machineId,
         },
         timeout: 4000,
       };
@@ -141,6 +143,7 @@ const flushLogQueue = async () => {
 
     return { sent: batch.length, accepted, rejected };
   } catch (err) {
+    diagnostics.failedUploads += 1;
     diagnostics.lastDeliveryError = err.message;
     logger.warn(`Failed to flush log batch (${batch.length} logs): ${err.message}. Re-queueing.`);
     // Put back at beginning of queue while respecting MAX_QUEUE_SIZE

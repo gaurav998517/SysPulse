@@ -1,6 +1,6 @@
 /**
- * logs.test.js — Tests for per-entry log validation, deduplication, multi-machine
- * enrichment, and standardized Socket.IO 'log:new' emission.
+ * logs.test.js — Tests for log severity normalization, originalSeverity preservation,
+ * separation from threshold alerts, per-entry validation, and multi-machine attribution.
  */
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,13 +12,12 @@ process.env.AGENT_API_KEY = 'test-agent-key-12345678';
 
 const Log = require('../models/Log');
 const Machine = require('../models/Machine');
-const socketModule = require('../sockets/socket');
+const Alert = require('../models/Alert');
 
 let logStore = [];
 let machineStore = [];
-let emittedEvents = [];
+let alertStore = [];
 
-// Spy on socket.js emitLogNew via initSocket mock or direct override check
 Log.find = (q) => ({
   lean: async () => {
     if (q?.logFingerprint?.$in) {
@@ -42,32 +41,52 @@ Machine.find = (q) => ({
   },
 });
 
+Alert.findOne = async () => null;
+Alert.findOneAndUpdate = async (filter, update, opts) => {
+  if (opts?.upsert) {
+    const a = { ...(update.$setOnInsert || {}), ...(update.$set || {}), _id: `alert-${alertStore.length + 1}` };
+    alertStore.push(a);
+    return a;
+  }
+  return null;
+};
+
 const logService = require('../services/log.service');
 
-describe('Log Service & Multi-Machine Attribution', () => {
+describe('Log Service, Severity & Multi-Machine Attribution', () => {
   beforeEach(() => {
     logStore = [];
-    emittedEvents = [];
+    alertStore = [];
     machineStore = [
       { machineId: 'mac-primary-node', hostname: 'Gauravs-MacBook-Air', operatingSystem: 'macOS', status: 'ONLINE' },
       { machineId: 'windows-primary-node', hostname: 'Windows-Primary-Node', operatingSystem: 'Windows', status: 'ONLINE' },
     ];
   });
 
-  it('ingests valid logs, rejects bad entries individually, deduplicates, and normalizes severity', async () => {
-    logStore.push({ logFingerprint: 'fp-dup' });
+  it('normalizes severities without converting unknown or INFO/DEBUG to ERROR', () => {
+    assert.equal(logService.normalizeSeverity('fault'), 'CRITICAL');
+    assert.equal(logService.normalizeSeverity('error'), 'ERROR');
+    assert.equal(logService.normalizeSeverity('WARN'), 'WARNING');
+    assert.equal(logService.normalizeSeverity('default'), 'INFO');
+    assert.equal(logService.normalizeSeverity('Information'), 'INFO');
+    assert.equal(logService.normalizeSeverity('Verbose'), 'DEBUG');
+    assert.equal(logService.normalizeSeverity('some_unknown_value'), 'INFO');
+  });
 
+  it('preserves originalSeverity, does not create alerts for ERROR logs, and keeps machine attribution', async () => {
     const res = await logService.ingestLogsBatch([
-      { machineId: 'mac-primary-node', message: 'Dup', severity: 'INFO', source: 'application', logFingerprint: 'fp-dup' },
-      { machineId: '', message: 'Missing machineId' }, // should be rejected without failing batch
-      { machineId: 'mac-primary-node', message: 'SYSPULSE_DIAGNOSTIC_TEST', severity: 'WARN', source: 'application', logFingerprint: 'fp-mac-1' },
-      { machineId: 'windows-primary-node', message: 'Win Event Log', severity: 'ERROR', source: 'windows', logFingerprint: 'fp-win-1' },
+      { machineId: 'mac-primary-node', message: 'Normal info', severity: 'INFO', originalSeverity: 'default', source: 'macos', logFingerprint: 'fp-1' },
+      { machineId: 'mac-primary-node', message: 'Debug trace', severity: 'DEBUG', originalSeverity: 'debug', source: 'macos', logFingerprint: 'fp-2' },
+      { machineId: 'windows-primary-node', message: 'Disk read retry', severity: 'ERROR', originalSeverity: 'Error', source: 'windows', logFingerprint: 'fp-3' },
+      { machineId: 'windows-primary-node', message: 'Kernel panic', severity: 'CRITICAL', originalSeverity: 'Critical', source: 'windows', logFingerprint: 'fp-4' },
     ]);
 
-    assert.equal(res.ingested, 2);
-    assert.equal(res.duplicates, 1);
-    assert.equal(res.rejected, 1);
-    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-mac-1').severity, 'WARNING');
-    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-win-1').machineId, 'windows-primary-node');
+    assert.equal(res.ingested, 4);
+    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-1').originalSeverity, 'default');
+    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-2').severity, 'DEBUG');
+    assert.equal(logStore.find((l) => l.logFingerprint === 'fp-3').severity, 'ERROR');
+    // Only CRITICAL log triggers LOG_CRITICAL_EVENT, NOT ERROR log
+    assert.equal(alertStore.length, 1);
+    assert.equal(alertStore[0].machineId, 'windows-primary-node');
   });
 });

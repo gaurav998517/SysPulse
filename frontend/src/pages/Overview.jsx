@@ -28,34 +28,57 @@ import { StatCard } from '../components/common/StatCard';
 import { Badge } from '../components/common/Badge';
 
 export const Overview = () => {
-  const { latestMetric, metricHistory, liveLogs, machineStatus, alerts, isStale } = useSocket();
+  const {
+    machines,
+    activeMachineId,
+    setActiveMachineId,
+    latestMetric: liveMachineMetric,
+    metricHistory,
+    liveLogs,
+    machineStatus,
+    alerts,
+    isStale,
+  } = useSocket();
+  const [fetchedLatestMetric, setFetchedLatestMetric] = useState(null);
   const [historyData, setHistoryData] = useState([]);
   const [initialAlerts, setInitialAlerts] = useState([]);
   const [timeFilter, setTimeFilter] = useState('10m'); // '10m', '1h', '24h'
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
 
-  // Fetch active alerts on mount so Overview doesn't sit empty before next Socket.IO event
+  const latestMetric = liveMachineMetric || fetchedLatestMetric;
+
+  // Fetch machine-specific latest metric, history, and active alerts when activeMachineId changes
   useEffect(() => {
-    const fetchInitialAlerts = async () => {
+    const fetchMachineData = async () => {
       try {
-        const res = await api.get('/alerts?status=ACTIVE&limit=10');
-        if (res.data?.success) {
-          setInitialAlerts(res.data.data || []);
+        const machineParam = activeMachineId ? `&machineId=${encodeURIComponent(activeMachineId)}` : '';
+        const [latestRes, alertsRes] = await Promise.allSettled([
+          activeMachineId ? api.get(`/metrics/latest?machineId=${encodeURIComponent(activeMachineId)}`) : Promise.resolve(null),
+          api.get(`/alerts?status=ACTIVE&limit=10${machineParam}`),
+        ]);
+        if (latestRes.status === 'fulfilled' && latestRes.value?.data?.success) {
+          setFetchedLatestMetric(latestRes.value.data.data || null);
+        } else {
+          setFetchedLatestMetric(null);
+        }
+        if (alertsRes.status === 'fulfilled' && alertsRes.value?.data?.success) {
+          setInitialAlerts(alertsRes.value.data.data || []);
         }
       } catch (err) {
-        // Fallback to live Socket.IO alerts
+        // Fallback to live Socket.IO state
       }
     };
-    fetchInitialAlerts();
-  }, []);
+    fetchMachineData();
+  }, [activeMachineId]);
 
-  // Merge live Socket.IO alerts over initial fetched alerts
+  // Merge live Socket.IO alerts over initial fetched alerts (scoped to activeMachineId if selected)
   const activeAlertsList = React.useMemo(() => {
     const map = new Map();
     for (const a of initialAlerts) {
       if (a.status === 'ACTIVE') map.set(a._id || `${a.machineId}-${a.type}-${a.mount}`, a);
     }
     for (const a of alerts) {
+      if (activeMachineId && a.machineId !== activeMachineId) continue;
       const key = a._id || `${a.machineId}-${a.type}-${a.mount}`;
       if (a.status === 'RESOLVED') {
         map.delete(key);
@@ -64,16 +87,17 @@ export const Overview = () => {
       }
     }
     return Array.from(map.values()).slice(0, 6);
-  }, [initialAlerts, alerts]);
+  }, [initialAlerts, alerts, activeMachineId]);
 
-  // Fetch historical metrics when timeFilter changes or on initial load
+  // Fetch historical metrics when timeFilter or activeMachineId changes
   useEffect(() => {
     const fetchHistory = async () => {
       setIsLoadingHistory(true);
       try {
-        const res = await api.get(`/metrics/history?duration=${timeFilter}&limit=100`);
-        if (res.data && res.data.success && res.data.data.length > 0) {
-          const formatted = res.data.data.map((m) => ({
+        const machineParam = activeMachineId ? `&machineId=${encodeURIComponent(activeMachineId)}` : '';
+        const res = await api.get(`/metrics/history?duration=${timeFilter}&limit=100${machineParam}`);
+        if (res.data && res.data.success) {
+          const formatted = (res.data.data || []).map((m) => ({
             time: new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
             cpu: m.cpuUsage,
             ram: m.ramUsage,
@@ -81,14 +105,14 @@ export const Overview = () => {
           setHistoryData(formatted);
         }
       } catch (err) {
-        // Fallback to live sliding metricHistory if backend query fails
+        // Fallback
       } finally {
         setIsLoadingHistory(false);
       }
     };
 
     fetchHistory();
-  }, [timeFilter]);
+  }, [timeFilter, activeMachineId]);
 
   // Combine sliding metricHistory when in '10m' live mode
   const displayChartData =
@@ -166,13 +190,28 @@ export const Overview = () => {
             <p className="text-xs text-sysMuted mt-0.5">
               {machineStatus?.machineId ? `ID: ${machineStatus.machineId} • ` : ''}
               OS: {machineStatus?.systemInfo?.distro || machineStatus?.operatingSystem || 'Unknown'} •
+              {machineStatus?.systemInfo?.cpuModel ? ` CPU: ${machineStatus.systemInfo.cpuModel} • ` : ' '}
               Cores: {machineStatus?.systemInfo?.cores ?? '—'} • RAM: {machineStatus?.systemInfo?.totalMemory ? formatBytes(machineStatus.systemInfo.totalMemory) : '—'}
               {machineStatus?.lastHeartbeat ? ` • Last seen: ${new Date(machineStatus.lastHeartbeat).toLocaleTimeString()}` : ''}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs text-sysMuted border-t md:border-t-0 pt-3 md:pt-0 border-sysBorder">
+        <div className="flex flex-wrap items-center gap-4 text-xs text-sysMuted border-t md:border-t-0 pt-3 md:pt-0 border-sysBorder">
+          {machines.length > 0 && (
+            <select
+              value={activeMachineId}
+              onChange={(e) => setActiveMachineId(e.target.value)}
+              aria-label="Select monitored machine"
+              className="bg-sysSecondary border border-sysBorder text-sysText text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-sysAccent"
+            >
+              {machines.map((m) => (
+                <option key={m.machineId} value={m.machineId}>
+                  {m.hostname} ({m.operatingSystem || 'Unknown'}) — {m.status}
+                </option>
+              ))}
+            </select>
+          )}
           <div>
             <span className="block text-[10px] uppercase font-semibold text-sysMuted">Uptime</span>
             <span className="font-mono text-sysText font-medium">
@@ -483,12 +522,15 @@ export const Overview = () => {
           </div>
 
           <div className="space-y-2 font-mono text-xs">
-            {liveLogs.length === 0 ? (
+            {liveLogs.filter((l) => !activeMachineId || l.machineId === activeMachineId).length === 0 ? (
               <div className="p-6 text-center text-sysMuted text-xs bg-sysSecondary/20 rounded-xl border border-sysBorder font-sans">
                 Awaiting incoming log stream from monitoring agent...
               </div>
             ) : (
-              liveLogs.slice(0, 5).map((log, idx) => (
+              liveLogs
+                .filter((l) => !activeMachineId || l.machineId === activeMachineId)
+                .slice(0, 5)
+                .map((log, idx) => (
                 <div
                   key={log._id || idx}
                   className="p-2.5 bg-sysDark/70 border border-sysBorder rounded-lg flex items-center justify-between gap-2 overflow-hidden"

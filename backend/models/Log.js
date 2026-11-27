@@ -18,9 +18,13 @@ const logSchema = new mongoose.Schema({
   },
   severity: {
     type: String,
-    enum: ['INFO', 'WARNING', 'ERROR', 'CRITICAL'],
+    enum: ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
     required: true,
     index: true,
+  },
+  originalSeverity: {
+    type: String,
+    default: null,
   },
   message: {
     type: String,

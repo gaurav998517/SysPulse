@@ -9,9 +9,12 @@ const VALID_SOURCES = new Set(['application', 'windows', 'macos', 'system']);
 const normalizeSeverity = (sev) => {
   if (!sev || typeof sev !== 'string') return 'INFO';
   const upper = sev.trim().toUpperCase();
-  if (upper === 'CRITICAL' || upper === 'CRIT' || upper === 'FATAL') return 'CRITICAL';
+  if (upper === 'CRITICAL' || upper === 'CRIT' || upper === 'FATAL' || upper === 'FAULT') return 'CRITICAL';
   if (upper === 'ERROR' || upper === 'ERR') return 'ERROR';
-  if (upper === 'WARNING' || upper === 'WARN') return 'WARNING';
+  if (upper === 'WARNING' || upper === 'WARN' || upper === 'NOTICE') return 'WARNING';
+  if (upper === 'DEBUG' || upper === 'VERBOSE' || upper === 'TRACE') return 'DEBUG';
+  if (upper === 'INFO' || upper === 'INFORMATION' || upper === 'DEFAULT') return 'INFO';
+  // Unknown severities default safely to INFO — never convert everything to ERROR
   return 'INFO';
 };
 
@@ -75,6 +78,7 @@ const ingestLogsBatch = async (logs = []) => {
       machineId: item.machineId.trim(),
       source: normalizeSource(item.source),
       severity: normalizeSeverity(item.severity),
+      originalSeverity: item.originalSeverity ? String(item.originalSeverity) : (item.severity ? String(item.severity) : null),
       message: item.message.trim(),
       eventId: item.eventId != null ? String(item.eventId) : null,
       metadata: item.metadata && typeof item.metadata === 'object' ? item.metadata : {},
@@ -109,6 +113,7 @@ const ingestLogsBatch = async (logs = []) => {
     machineId: item.machineId,
     source: item.source,
     severity: item.severity,
+    originalSeverity: item.originalSeverity,
     message: item.message,
     eventId: item.eventId,
     logFingerprint: item.fingerprint,
@@ -141,6 +146,7 @@ const ingestLogsBatch = async (logs = []) => {
       operatingSystem: machine?.operatingSystem || 'Unknown',
       timestamp: logEntry.timestamp,
       severity: logEntry.severity,
+      originalSeverity: logEntry.originalSeverity || null,
       source: logEntry.source,
       eventId: logEntry.eventId || null,
       message: logEntry.message,

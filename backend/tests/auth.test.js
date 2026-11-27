@@ -26,9 +26,7 @@ User.findById = (id) => ({
   select: async () => users.find((u) => u._id === id) || null,
 });
 
-// Stub mongoose readyState for unit test
-Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
-
+// Stub mongoose readyState inside login test only (after models compile)
 const { login } = require('../controllers/auth.controller');
 const { protect, requireRole } = require('../middleware/auth');
 const { validateAgent } = require('../middleware/validateAgent');
@@ -53,6 +51,7 @@ describe('Auth & Authorization', () => {
   });
 
   it('issues a valid JWT on correct credentials', async () => {
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
     const hash = await bcryptjs.hash('secret123', 10);
     users.push({
       _id: 'u1',
@@ -66,6 +65,7 @@ describe('Auth & Authorization', () => {
 
     const res = mockRes();
     await login({ body: { identifier: 'admin', password: 'secret123' } }, res);
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
     assert.equal(res.statusCode, 200);
     assert.ok(res.body.token);
     const decoded = jwt.verify(res.body.token, process.env.JWT_SECRET);
@@ -101,13 +101,19 @@ describe('Auth & Authorization', () => {
     assert.equal(nextCalled, false);
   });
 
-  it('validateAgent rejects invalid API key and accepts valid key', () => {
+  it('validateAgent rejects invalid API key and accepts valid key', async () => {
+    const Machine = require('../models/Machine');
+    const origFindOne = Machine.findOne;
+    Machine.findOne = () => ({ select: () => ({ lean: async () => null }) });
+
     const res1 = mockRes();
-    validateAgent({ headers: { 'x-agent-key': 'wrong' } }, res1, () => {});
+    await validateAgent({ headers: { 'x-agent-key': 'wrong' }, body: {}, query: {} }, res1, () => {});
     assert.equal(res1.statusCode, 401);
 
     let ok = false;
-    validateAgent({ headers: { 'x-agent-key': process.env.AGENT_API_KEY } }, mockRes(), () => { ok = true; });
+    await validateAgent({ headers: { 'x-agent-key': process.env.AGENT_API_KEY }, body: {}, query: {} }, mockRes(), () => { ok = true; });
     assert.equal(ok, true);
+
+    Machine.findOne = origFindOne;
   });
 });

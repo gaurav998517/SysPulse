@@ -6,15 +6,17 @@ const { evaluateMetricsAlerts } = require('./alert.service');
 const MAX_HISTORY_LIMIT = 1000;
 
 const saveMetric = async (metricData) => {
+  // Require a registered Machine record — never accept metrics without valid machine identity
+  // and never mark a machine ONLINE purely from metrics (status is governed by heartbeat).
+  const machine = await Machine.findOne({ machineId: metricData.machineId }).lean();
+  if (!machine) {
+    const err = new Error(`Machine '${metricData.machineId}' is not registered. Send heartbeat first.`);
+    err.statusCode = 404;
+    throw err;
+  }
+
   const metric = new Metric(metricData);
   await metric.save();
-
-  // Keep machine lastHeartbeat & status in sync
-  await Machine.findOneAndUpdate(
-    { machineId: metricData.machineId },
-    { lastHeartbeat: new Date(), status: 'ONLINE' },
-    { upsert: false }
-  );
 
   // Evaluate thresholds & generate alerts
   await evaluateMetricsAlerts(metric);

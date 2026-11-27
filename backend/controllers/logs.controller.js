@@ -131,6 +131,7 @@ const getPipelineStatus = async (req, res) => {
           operatingSystem: m.operatingSystem,
           status: m.status,
           lastHeartbeat: m.lastHeartbeat,
+          agentDiagnostics: m.agentDiagnostics || null,
         })),
       },
     });

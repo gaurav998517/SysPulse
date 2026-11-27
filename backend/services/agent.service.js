@@ -1,6 +1,8 @@
+const crypto = require('crypto');
 const Machine = require('../models/Machine');
 const Alert = require('../models/Alert');
 const { broadcastEvent } = require('../sockets/socket');
+const { hashApiKey } = require('../middleware/validateAgent');
 
 const OFFLINE_THRESHOLD_MS = 45 * 1000; // 45 seconds
 
@@ -27,7 +29,7 @@ const resolveOperatingSystem = (operatingSystem, systemInfo = {}) => {
 
 // Handle heartbeat sent by the agent
 const processHeartbeat = async (heartbeatData) => {
-  const { machineId, hostname, operatingSystem, systemInfo } = heartbeatData;
+  const { machineId, hostname, operatingSystem, osVersion, ipAddress, agentVersion, systemInfo, agentDiagnostics } = heartbeatData;
 
   if (!machineId || typeof machineId !== 'string' || !machineId.trim()) {
     const err = new Error('machineId is required');
@@ -38,21 +40,25 @@ const processHeartbeat = async (heartbeatData) => {
   const normalizedOs = resolveOperatingSystem(operatingSystem, systemInfo);
   const now = new Date();
   let machine = await Machine.findOne({ machineId });
+  let isNewRegistration = false;
 
   if (!machine) {
+    isNewRegistration = true;
     machine = new Machine({
       machineId,
       hostname: hostname || machineId,
       operatingSystem: normalizedOs,
+      osVersion: osVersion || systemInfo?.release || '',
+      ipAddress: ipAddress || '',
+      agentVersion: agentVersion || '1.0.0',
       systemInfo: systemInfo || {},
+      agentDiagnostics: agentDiagnostics || {},
       status: 'ONLINE',
       lastHeartbeat: now,
       registeredAt: now,
     });
   } else {
     // Duplicate / conflicting identity guard:
-    // Reject if a different physical host (different hostname AND different platform,
-    // or another actively ONLINE host with a different hostname) tries to claim this machineId.
     const existingPlatform = machine.systemInfo?.platform;
     const incomingPlatform = systemInfo?.platform;
     const hostnameChanged = hostname && machine.hostname && machine.hostname !== hostname;
@@ -66,13 +72,21 @@ const processHeartbeat = async (heartbeatData) => {
       throw err;
     }
 
-    // Update status, hostname, operatingSystem, and systemInfo on every valid heartbeat
     machine.status = 'ONLINE';
     machine.lastHeartbeat = now;
     if (hostname) machine.hostname = hostname;
     if (normalizedOs !== 'Unknown') machine.operatingSystem = normalizedOs;
+    if (osVersion || systemInfo?.release) machine.osVersion = osVersion || systemInfo.release;
+    if (ipAddress) machine.ipAddress = ipAddress;
+    if (agentVersion) machine.agentVersion = agentVersion;
     if (systemInfo && Object.keys(systemInfo).length > 0) {
       machine.systemInfo = { ...(machine.systemInfo?.toObject ? machine.systemInfo.toObject() : machine.systemInfo), ...systemInfo };
+    }
+    if (agentDiagnostics && typeof agentDiagnostics === 'object') {
+      machine.agentDiagnostics = {
+        ...(machine.agentDiagnostics?.toObject ? machine.agentDiagnostics.toObject() : machine.agentDiagnostics),
+        ...agentDiagnostics,
+      };
     }
   }
 
@@ -86,17 +100,71 @@ const processHeartbeat = async (heartbeatData) => {
     // Suppress if alert service not ready
   }
 
-  // Broadcast real-time status update
-  broadcastEvent('machine-status', {
+  const statusPayload = {
     machineId: machine.machineId,
     hostname: machine.hostname,
     operatingSystem: machine.operatingSystem,
+    osVersion: machine.osVersion,
+    ipAddress: machine.ipAddress,
+    agentVersion: machine.agentVersion,
     status: machine.status,
     lastHeartbeat: machine.lastHeartbeat,
+    registeredAt: machine.registeredAt,
     systemInfo: machine.systemInfo,
-  });
+    agentDiagnostics: machine.agentDiagnostics,
+  };
+
+  if (isNewRegistration) {
+    broadcastEvent('machine-registered', statusPayload);
+  }
+  broadcastEvent('machine-status', statusPayload);
 
   return machine;
+};
+
+// Provision a new machine with a unique machine-bound agent token
+const enrollMachine = async ({ machineId, hostname, operatingSystem = 'Unknown', enrolledBy = 'admin' }) => {
+  const cleanId = (machineId && machineId.trim())
+    ? machineId.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-')
+    : `node-${crypto.randomBytes(4).toString('hex')}`;
+
+  const existing = await Machine.findOne({ machineId: cleanId });
+  if (existing) {
+    const err = new Error(`Machine ID '${cleanId}' is already registered`);
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const rawToken = `syspulse_m_${crypto.randomBytes(24).toString('hex')}`;
+  const machine = new Machine({
+    machineId: cleanId,
+    hostname: (hostname && hostname.trim()) || cleanId,
+    operatingSystem: resolveOperatingSystem(operatingSystem),
+    status: 'OFFLINE',
+    apiKeyHash: hashApiKey(rawToken),
+    enrolledBy,
+    registeredAt: new Date(),
+  });
+
+  await machine.save();
+
+  const publicMachine = machine.toObject();
+  delete publicMachine.apiKeyHash;
+
+  broadcastEvent('machine-registered', publicMachine);
+
+  return { machine: publicMachine, agentApiKey: rawToken };
+};
+
+// Rotate a machine's bound agent token
+const rotateMachineKey = async (machineId) => {
+  const machine = await Machine.findOne({ machineId });
+  if (!machine) return null;
+
+  const rawToken = `syspulse_m_${crypto.randomBytes(24).toString('hex')}`;
+  machine.apiKeyHash = hashApiKey(rawToken);
+  await machine.save();
+  return { machineId: machine.machineId, agentApiKey: rawToken };
 };
 
 // Admin-only decommissioning of an obsolete machine registration
@@ -163,6 +231,8 @@ const checkMachineStatusTimeouts = async () => {
 
 module.exports = {
   processHeartbeat,
+  enrollMachine,
+  rotateMachineKey,
   decommissionMachine,
   checkMachineStatusTimeouts,
   resolveOperatingSystem,
